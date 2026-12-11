@@ -6,6 +6,7 @@ from opendbc.car import Bus, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import RadarInterfaceBase
 from opendbc.car.hyundai.hyundaicanfd import CanBus
+from opendbc.car.hyundai.escc import EsccLead, enabled as escc_enabled
 from opendbc.car.hyundai.values import (CAR, DBC, HyundaiFlags, HYUNDAI_MRR35_RADAR_DBC, HYUNDAI_MRR30_RADAR_DBC,
                                         HYUNDAI_GV70_RADAR_DBC, HYUNDAI_G90_RADAR_DBC, is_blended)
 
@@ -202,9 +203,13 @@ class RadarInterface(RadarInterfaceBase):
     self.trigger_msg = self.start_addr + (RADAR_MSG_COUNT if self.g90 else self.msg_count) - 1
 
     self.radar_off_can = CP.radarUnavailable
-    self.rcp = get_radar_can_parser(CP)
+    # Behind an ESCC interceptor the radar's own ACC target is the only radar source.
+    self.escc_lead = EsccLead(CP) if escc_enabled(CP) else None
+    self.rcp = None if self.escc_lead is not None else get_radar_can_parser(CP)
 
   def update(self, can_strings):
+    if self.escc_lead is not None:
+      return self.escc_lead.update(can_strings)
     if self.radar_off_can or (self.rcp is None):
       return super().update(None)
 

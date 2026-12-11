@@ -1,10 +1,14 @@
 """Current radard Track -> qualified custom wire, with no control consumer."""
 
 from collections.abc import Iterator
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 import capnp
 
+from opendbc.car.hyundai.values import HyundaiFlags
 from openpilot.cereal import messaging
+from openpilot.selfdrive.controls import radard
 from openpilot.selfdrive.controls.radard import RadarD
 
 
@@ -175,6 +179,24 @@ class AdjacentRadarTransportTest(unittest.TestCase):
     radar.publish(publisher)
     self.assertFalse(publisher.messages['starpilotRadarState'].valid)
     self.assertEqual(publisher.messages['starpilotRadarState'].starpilotRadarState.qualifiedAdjacent.status, 'unknown')
+
+  def test_escc_acc_target_is_not_adjacent_radar(self):
+    # An ESCC radar point is only the stock radar's ACC target, so adjacent lanes stay unobserved.
+    for safety_param, radar_available in ((0x86, False), (0x06, True)):
+      with self.subTest(safety_param=hex(safety_param)):
+        cp = SimpleNamespace(brand='hyundai', carFingerprint='HYUNDAI_SONATA_HYBRID', radarDelay=0., radarUnavailable=False,
+                             openpilotLongitudinalControl=True, flags=int(HyundaiFlags.USE_FCA),
+                             safetyConfigs=[SimpleNamespace(safetyParam=safety_param)])
+        sources = SimpleNamespace(update=Mock(side_effect=StopIteration))
+        with patch.object(radard, 'Params'), patch.object(radard, 'config_realtime_process'), \
+             patch.object(radard, 'set_core_affinity'), patch.object(radard, 'feature_enabled', return_value=True), \
+             patch.object(radard, 'voacc_selected', return_value=False), \
+             patch.object(radard.messaging, 'log_from_bytes', return_value=cp), \
+             patch.object(radard.messaging, 'SubMaster', return_value=sources), \
+             patch.object(radard.messaging, 'PubMaster'), patch.object(radard, 'RadarD') as radar_d:
+          with self.assertRaises(StopIteration):
+            radard.main()
+        self.assertIs(radar_d.call_args.kwargs['radar_available'], radar_available)
 
   def test_default_off_keeps_only_original_radar_output_and_never_samples_clocks(self):
     def forbidden_clock():

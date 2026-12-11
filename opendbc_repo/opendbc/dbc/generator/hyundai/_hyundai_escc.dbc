@@ -1,0 +1,17 @@
+CM_ "Adapted from sunnypilot/opendbc b4503632, DevTekVE";
+BO_ 683 ESCC: 8 XXX
+ SG_ FCA_CmdAct : 0|1@1+ (1,0) [0|1] "" XXX
+ SG_ CF_VSM_Warn_FCA11 : 1|2@1+ (1,0) [0|3] "" XXX
+ SG_ AEB_CmdAct : 3|1@1+ (1,0) [0|1] "" XXX
+ SG_ CF_VSM_Warn_SCC12 : 4|2@1+ (1,0) [0|3] "" XXX
+ SG_ CF_VSM_DecCmdAct_SCC12 : 6|1@1+ (1,0) [0|1] "" XXX
+ SG_ CF_VSM_DecCmdAct_FCA11 : 7|1@1+ (1,0) [0|1] "" XXX
+ SG_ CR_VSM_DecCmd_SCC12 : 8|8@1+ (0.01,0) [0|2.55] "g" XXX
+ SG_ ObjValid : 16|1@1+ (1,0) [0|1] "" XXX
+ SG_ ACC_ObjStatus : 17|2@1+ (1,0) [0|3] "" XXX
+ SG_ ACC_ObjLatPos : 24|9@1+ (0.1,-20) [-20|31.1] "m" XXX
+ SG_ ACC_ObjDist : 33|11@1+ (0.1,0) [0|204.7] "m" XXX
+ SG_ ACC_ObjRelSpd : 44|12@1+ (0.1,-170) [-170|239.5] "m/s" XXX
+ SG_ CR_VSM_DecCmd_FCA11 : 56|8@1+ (0.01,0) [0|2.55] "g" XXX
+
+CM_ BO_ 683 "Sent by the ESCC interceptor on each stock radar SCC11. Lead fields are copied from that SCC11; AEB fields are cached from the last SCC12/FCA11 and may be stale.";

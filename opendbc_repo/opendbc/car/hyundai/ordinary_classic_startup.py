@@ -14,7 +14,9 @@ CARS = CLASSIC_LONG_IDS - {CAR.GENESIS_G90}
 
 
 def required(cp):
-  return cp.carFingerprint in CARS and cp.openpilotLongitudinalControl
+  from opendbc.car.hyundai.escc import enabled as escc_enabled
+  # The ESCC interceptor keeps the radar online; no radar disable is sent.
+  return cp.carFingerprint in CARS and cp.openpilotLongitudinalControl and not escc_enabled(cp)
 
 
 class OrdinaryClassicStartup(G90Startup):

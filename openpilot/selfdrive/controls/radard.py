@@ -443,8 +443,10 @@ def main() -> None:
   pm = messaging.PubMaster(['radarState', 'starpilotRadarState'] if adjacent_enabled else ['radarState'])
 
   from opendbc.car.honda.bosch_a_radar import VERIFIED_BOSCH_A_CARS
+  from opendbc.car.hyundai.escc import enabled as escc_enabled
   honda_bosch_a = CP.brand == "honda" and CP.carFingerprint in VERIFIED_BOSCH_A_CARS and not CP.radarUnavailable
-  RD = RadarD(CP.radarDelay, adjacent_enabled=adjacent_enabled, radar_available=not CP.radarUnavailable,
+  # An ESCC radar point is only the radar's ACC target, so adjacent lanes stay unobserved.
+  RD = RadarD(CP.radarDelay, adjacent_enabled=adjacent_enabled, radar_available=not CP.radarUnavailable and not escc_enabled(CP),
               honda_bosch_a_radar=honda_bosch_a, use_voacc=voacc_selected(params, CP),
               path_aware_low_speed=corolla_eligible(CP))
   set_core_affinity([3, 5])

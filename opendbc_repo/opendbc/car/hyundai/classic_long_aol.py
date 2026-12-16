@@ -1,6 +1,7 @@
 from opendbc.car import structs
 from opendbc.car.hyundai.values import CAR, HyundaiFlags, HyundaiSafetyFlags, is_blended
 from opendbc.car.hyundai.classic_scc_aol import CLASSIC_SCC_IDS, stock_word
+from opendbc.car.hyundai.escc import enabled as escc_enabled
 
 AOL_MARKER = 0x0400
 AOL_EXPERIENCE = 32
@@ -20,14 +21,17 @@ _IDENTITY_MASK = int(
 CLASSIC_LONG_IDS = frozenset(identity for identity in CLASSIC_SCC_IDS if not int(identity.config.flags) & _EXCLUDED)
 REFRESH_LONG_IDS = frozenset((CAR.HYUNDAI_ELANTRA_2024, CAR.HYUNDAI_ELANTRA_HEV_2024))
 REFRESH_LONG_AOL_WORDS = frozenset((0x840C, 0x840E, 0x8C0C, 0x8C0E))
-LONG_AOL_WORDS = REFRESH_LONG_AOL_WORDS | frozenset(AOL_MARKER | 4 | gas | limits | lda for gas in (0, 1, 2) for limits in (0, 64) for lda in (0, 2048))
+LONG_AOL_WORDS = REFRESH_LONG_AOL_WORDS | frozenset(
+  AOL_MARKER | 4 | gas | limits | lda | escc
+  for gas in (0, 1, 2) for limits in (0, 64) for lda in (0, 2048) for escc in (0, int(HyundaiSafetyFlags.ESCC))
+)
 
 
 def ordinary_word(cp):
   from opendbc.car.hyundai.legacy_long_aol import CARS, ordinary_word as legacy_word
   if cp.carFingerprint in CARS:
     return legacy_word(cp)
-  return stock_word(cp) | int(HyundaiSafetyFlags.LONG)
+  return stock_word(cp) | int(HyundaiSafetyFlags.LONG) | (int(HyundaiSafetyFlags.ESCC) if escc_enabled(cp) else 0)
 
 
 def aol_word(cp):
@@ -77,4 +81,5 @@ def native_accepts(cp, model, param):
 def independent_buttons_qualified(cp, *, marked_only=True):
   return bool(cp.carFingerprint in CLASSIC_LONG_IDS | REFRESH_LONG_IDS and qualified(cp, marked_only=marked_only) and
               cp.alternativeExperience in ((AOL_EXPERIENCE,) if marked_only else (0, AOL_EXPERIENCE)) and
-              aol_word(cp) in REFRESH_LONG_AOL_WORDS | {0xC04, 0xC05, 0xC06, 0xC44, 0xC45, 0xC46})
+              # qualified() already admitted ESCC only for an eligible car.
+              (aol_word(cp) & ~int(HyundaiSafetyFlags.ESCC)) in REFRESH_LONG_AOL_WORDS | {0xC04, 0xC05, 0xC06, 0xC44, 0xC45, 0xC46})

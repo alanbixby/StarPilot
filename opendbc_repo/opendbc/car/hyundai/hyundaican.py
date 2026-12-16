@@ -5,6 +5,7 @@ from opendbc.car.hyundai.hyundaicanfd import CanBus
 from opendbc.car.hyundai.g90_lead import CanLeadData, eligible as g90_lead_eligible
 from opendbc.car.crc import CRC8J1850, mk_crc8_fun
 from opendbc.car.hyundai.values import is_blended, CAR, HyundaiFlags
+from opendbc.car.hyundai.escc import enabled as escc_enabled
 
 hyundai_checksum = mk_crc8_fun(CRC8J1850, init_crc=0xFD, xor_out=0xDF)
 
@@ -186,6 +187,11 @@ def create_lfahda_mfc(packer, enabled, *, lfa_icon=None):
   return packer.make_can_msg("LFAHDA_MFC", 0, values)
 
 
+def stock_fca_online(CP) -> bool:
+  # Camera SCC is never disabled, and ESCC keeps the radar online behind the interceptor.
+  return bool(CP.flags & HyundaiFlags.CAMERA_SCC) or escc_enabled(CP)
+
+
 def create_acc_commands(packer, enabled, accel, upper_jerk, idx, hud_control, set_speed, stopping, long_override, use_fca, CP, *,
                         lead_data=None, legacy_fca11=False, legacy_scc14=False):
   commands = []
@@ -224,6 +230,10 @@ def create_acc_commands(packer, enabled, accel, upper_jerk, idx, hud_control, se
     scc12_values["CF_VSM_ConfMode"] = 1
     scc12_values["AEB_Status"] = 1  # AEB disabled
 
+  if escc_enabled(CP):
+    # Match sunnypilot's ESCC status while leaving the request bits clear.
+    scc12_values["AEB_Status"] = 2
+
   scc12_dat = packer.make_can_msg("SCC12", 0, scc12_values)[1]
   scc12_values["CR_VSM_ChkSum"] = 0x10 - sum(sum(divmod(i, 16)) for i in scc12_dat) % 0x10
 
@@ -248,8 +258,8 @@ def create_acc_commands(packer, enabled, accel, upper_jerk, idx, hud_control, se
   commands.append(packer.make_can_msg("SCC14", 0, scc14_values))
 
   # Only send FCA11 on cars where it exists on the bus
-  # On Camera SCC cars, FCA11 is not disabled, so we forward stock FCA11 back to the car forward hooks
-  if use_fca and not (CP.flags & HyundaiFlags.CAMERA_SCC):
+  # On Camera SCC and ESCC cars the stock FCA11 source stays online and reaches the car
+  if use_fca and not stock_fca_online(CP):
     # note that some vehicles most likely have an alternate checksum/counter definition
     # https://github.com/commaai/opendbc/commit/9ddcdb22c4929baf310295e832668e6e7fcfa602
     fca11_values = {
@@ -282,8 +292,8 @@ def create_acc_opt(packer, CP):
   commands.append(packer.make_can_msg("SCC13", 0, scc13_values))
 
   # TODO: this needs to be detected and conditionally sent on unsupported long cars
-  # On Camera SCC cars, FCA12 is not disabled, so we forward stock FCA12 back to the car forward hooks
-  if not (CP.flags & HyundaiFlags.CAMERA_SCC):
+  # On Camera SCC and ESCC cars the stock FCA12 source stays online and reaches the car
+  if not stock_fca_online(CP):
     fca12_values = {
       "FCA_DrvSetState": 2,
       "FCA_USM": 1, # AEB disabled

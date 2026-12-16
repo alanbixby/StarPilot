@@ -384,7 +384,9 @@ int main() {
     for (const uint16_t gas : {0U, 1U, 2U}) {
       for (const uint16_t limits : {0U, 64U}) {
         for (const uint16_t lda : {0U, 2048U}) {
-          long_expected |= word == (0x0404U | gas | limits | lda);
+          for (const uint16_t escc : {0U, 128U}) {
+            long_expected |= word == (0x0404U | gas | limits | lda | escc);
+          }
         }
       }
     }

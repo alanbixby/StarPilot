@@ -777,6 +777,17 @@ static safety_config hyundai_init(uint16_t safety_param) {
     HYUNDAI_LONG_COMMON_TX_MSGS(2, true)
   };
 
+  // ESCC: an interceptor blocks the radar's SCC11-14 while the host sends them.
+  // The radar stays online, so its FCA11, FCA12, FRT_RADAR11 and diagnostics
+  // are never replaced or addressed by the host.
+  static const CanMsg HYUNDAI_LONG_ESCC_TX_MSGS[] = {
+    HYUNDAI_COMMON_TX_MSGS(0, false)
+    {0x420, 0, 8, .check_relay = true},  // SCC11 Bus 0
+    {0x421, 0, 8, .check_relay = true},  // SCC12 Bus 0
+    {0x50A, 0, 8, .check_relay = true},  // SCC13 Bus 0
+    {0x389, 0, 8, .check_relay = true},  // SCC14 Bus 0
+  };
+
   hyundai_common_init(param);
   hyundai_camera_scc |= hyundai_i30_2026;
   hyundai_daw_init(false, false);
@@ -810,6 +821,12 @@ static safety_config hyundai_init(uint16_t safety_param) {
     hyundai_longitudinal = true;
   }
   hyundai_legacy = false;
+  const uint16_t HYUNDAI_PARAM_ESCC = 128U;
+  const bool escc = GET_FLAG(param, HYUNDAI_PARAM_ESCC);
+  // ESCC words are exact: LONG and ESCC, optionally with EV or hybrid gas, alternate limits, and the
+  // classic long AOL marker with an optional LDA button. Marked words without the AOL experience are denied below.
+  const bool escc_supported = hyundai_longitudinal && ((param & 0xF3BCU) == 0x0084U) && ((param & 3U) != 3U) &&
+                              ((param & 0x0C00U) != 0x0800U);
 
   safety_config ret;
 #ifdef ALLOW_DEBUG
@@ -920,6 +937,8 @@ static safety_config hyundai_init(uint16_t safety_param) {
       } else {
         SET_TX_MSGS(HYUNDAI_CAMERA_SCC_LONG_TX_MSGS, ret);
       }
+    } else if (escc) {
+      SET_TX_MSGS(HYUNDAI_LONG_ESCC_TX_MSGS, ret);
     } else {
       if (hyundai_can_refresh_msgs) {
         SET_TX_MSGS(HYUNDAI_LONG_REFRESH_TX_MSGS, ret);
@@ -1056,7 +1075,7 @@ static safety_config hyundai_init(uint16_t safety_param) {
     }
   }
   hyundai_classic_scc_aol_rx_config(&ret, false);
-  if ((classic_long_aol_param(param) && !classic_long_aol_enabled) ||
+  if ((classic_long_aol_param(param) && !classic_long_aol_enabled) || (escc && !escc_supported) ||
       (!hyundai_non_scc_software_cruise && ((param == 0x1071U) || (param == 0x1471U) || (param == 0x1871U) || (param == 0x1C71U)))) {
     const safety_config denied = {0};
     ret = denied;

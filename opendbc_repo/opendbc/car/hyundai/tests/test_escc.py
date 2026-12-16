@@ -1,10 +1,11 @@
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
-from opendbc.can import CANParser
+from opendbc.can import CANPacker, CANParser
 from opendbc.car import Bus, gen_empty_fingerprint, structs
+from opendbc.car.can_definitions import CanData
 from opendbc.car.hyundai import escc
 from opendbc.car.hyundai.classic_long_aol import AOL_EXPERIENCE, LONG_AOL_WORDS, aol_word, independent_buttons_qualified, qualified
 from opendbc.car.hyundai.interface import CarInterface
@@ -16,15 +17,29 @@ SONATA_HYBRID = CAR.HYUNDAI_SONATA_HYBRID
 STOCK_RADAR_FRAMES = {0x38D, 0x483, 0x4A2, 0x7D0}  # FCA11, FCA12, FRT_RADAR11, radar UDS
 SCC_FRAMES = {0x420, 0x421, 0x50A, 0x389}
 
+MS = 1_000_000
+PACKERS = {}
+
+
 def params(identity=SONATA_HYBRID, *, escc_dlc=8, fca=((0, 8),), alpha=True, lda=False):
   fingerprint = gen_empty_fingerprint()
   for bus, length in fca:
-    fingerprint[bus][0x38D] = length
+    fingerprint[bus][escc.FCA11_ADDR] = length
   if lda:
     fingerprint[0][0x391] = 8
   if escc_dlc is not None:
     fingerprint[0][escc.ESCC_ADDR] = escc_dlc
   return CarInterface.get_params(identity, fingerprint, [], alpha, False, False)
+
+
+def packer(dbc_name=DBC[SONATA_HYBRID][Bus.pt]):
+  return PACKERS.setdefault(dbc_name, CANPacker(dbc_name))
+
+
+def normal_frames(ci):
+  # One frame of every message the car interface has read so far.
+  return [packer(parser.dbc_name).make_can_msg(state.name, parser.bus, {})
+          for parser in ci.can_parsers.values() for state in parser.message_states.values()]
 
 
 def test_sonata_hybrid_profile():
@@ -42,9 +57,7 @@ def test_sonata_hybrid_profile():
   assert CarInterface.startup_required(ordinary)
 
 
-def test_sunnypilot_classic_detection():
-  assert escc.enabled(params(fca=()))
-  assert escc.enabled(params(escc_dlc=7))
+def test_interceptor_on_another_bus_is_ignored():
   assert not escc.detected({2: {escc.ESCC_ADDR: 8}})
 
 
@@ -65,6 +78,32 @@ def test_only_verified_cars_select_escc(identity):
   assert not escc.enabled(ordinary)
 
 
+@pytest.mark.parametrize('kwargs', [
+  {'escc_dlc': 7},
+  {'fca': ()},  # SCC12-AEB cars would lose stock AEB with the radar's SCC12 blocked
+  {'fca': ((2, 8),)},  # the radar's FCA11 must reach the car side
+  {'fca': ((0, 4),)},
+])
+def test_partial_evidence_keeps_factory_cruise(kwargs):
+  # An interceptor is present, so ordinary LONG would disable the radar behind it and its stock AEB.
+  cp = params(**kwargs)
+  assert not escc.enabled(cp)
+  assert cp.alphaLongitudinalAvailable and not cp.openpilotLongitudinalControl and cp.pcmCruise
+  assert cp.safetyConfigs[0].safetyParam == HyundaiSafetyFlags.HYBRID_GAS
+  assert CarInterface.startup_owner(cp, SimpleNamespace(), requested=True) is None
+  with patch('opendbc.car.hyundai.interface.disable_ecu') as disable:
+    CarInterface.init(cp, list, lambda msgs: None)
+  disable.assert_not_called()
+
+
+@pytest.mark.parametrize('identity', sorted(CARS - escc.ESCC_CARS, key=str))
+def test_partial_evidence_on_other_cars_changes_nothing(identity):
+  cp, ordinary = params(identity, fca=()), params(identity, escc_dlc=None, fca=())
+  assert cp.openpilotLongitudinalControl == ordinary.openpilotLongitudinalControl
+  assert cp.safetyConfigs[0].safetyParam == ordinary.safetyConfigs[0].safetyParam
+  assert not escc.missed(ordinary)  # nor does an interceptor that appears later
+
+
 @pytest.mark.parametrize('identity,kwargs', [
   (SONATA_HYBRID, {'alpha': False}),
   (CAR.HYUNDAI_SONATA, {}),  # not verified with an interceptor
@@ -80,6 +119,14 @@ def test_unsupported_configurations_keep_the_existing_profile(identity, kwargs):
   config = cp.safetyConfigs[-1]
   if config.safetyModel == structs.CarParams.SafetyModel.hyundai:  # CAN-FD reuses the bit for another flag
     assert not config.safetyParam & HyundaiSafetyFlags.ESCC
+
+
+def test_flag_on_ineligible_car_is_not_trusted():
+  cp = params(escc_dlc=None, fca=())  # ordinary LONG without FCA11
+  assert cp.openpilotLongitudinalControl
+  cp.safetyConfigs[0].safetyParam |= HyundaiSafetyFlags.ESCC.value
+  assert not escc.enabled(cp)
+  assert not qualified(cp)
 
 
 @pytest.mark.parametrize('use_escc', [True, False])
@@ -138,10 +185,86 @@ def test_capnp_readers_see_the_same_profile():
                            safetyConfigs=[SimpleNamespace(safetyParam=param)])
   assert escc.enabled(reader(SONATA_HYBRID, 0x86))
   assert not escc.enabled(reader(SONATA_HYBRID, 0x06))
+  assert not escc.enabled(reader(SONATA_HYBRID, 0x86, flags=0))
   # CAN FD reuses the bit for its alternate steering message.
   assert not escc.enabled(reader(CAR.KIA_EV6, 0x80))
   # Other cars are rejected on identity alone, so partial CarParams stand-ins in other tests keep working.
   assert not escc.enabled(SimpleNamespace(carFingerprint='TOYOTA_RAV4'))
+
+
+def startup(cp):
+  # The deferred ordinary LONG takeover, as card runs it, up to the radar disable.
+  owner = CarInterface.startup_owner(cp, (list, [].extend), requested=True)
+  ci = CarInterface(owner.prepare_when_controls_ready(admission=lambda: True))
+  ci.update([])
+  owner.configure(ci)
+  owner.seal_publication()
+  return owner, ci
+
+
+def test_late_interceptor_blocks_the_radar_disable():
+  # No interceptor frame reached the fingerprint, so the profile is ordinary LONG and the radar is disabled before control.
+  owner, ci = startup(params(escc_dlc=None))
+  assert ci.CS.escc_missed
+  t = owner.floor_ns
+  normal = normal_frames(ci)
+  assert ci.update([(t + 10 * MS, normal)]).canValid and owner.sources_current(ci, t + 10 * MS)
+  # The interceptor starts relaying before the takeover.
+  cs = ci.update([(t + 20 * MS, [*normal, (escc.ESCC_ADDR, bytes(8), 0)])])
+  assert not cs.canValid and not owner.sources_current(ci, t + 20 * MS)
+  # Held for the drive, so StarPilot cannot engage on the profile.
+  assert not ci.update([(t + 1_000 * MS, normal)]).canValid
+  with pytest.raises(RuntimeError):
+    owner.commit_pending(ci, sources_current=False, control_current=True)
+  assert not owner.disable_attempted
+
+
+@pytest.mark.parametrize('kwargs', [{}, {'alpha': False}, {'escc_dlc': 7}])
+def test_interceptor_frames_never_invalidate_other_profiles(kwargs):
+  # ESCC itself, factory cruise with the toggle off, and factory cruise on incomplete evidence.
+  ci = CarInterface(params(**kwargs))
+  assert not ci.CS.escc_missed
+  ci.update([])
+  normal = normal_frames(ci)
+  for n in range(10):
+    cs = ci.update([(1_000_000_000 + n * 20 * MS, [*normal, (escc.ESCC_ADDR, bytes(8), 0)])])
+  assert cs.canValid
+
+
+@pytest.mark.parametrize('phase', ['initial drain', 'session reply', 'command drain', 'after command'])
+def test_diagnostic_window(phase):
+  owner, ci = startup(params(escc_dlc=None))
+  t = owner.floor_ns + 10 * MS
+  assert ci.update([(t, normal_frames(ci))]).canValid and owner.sources_current(ci, t)
+  sent = []
+  observed = []
+
+  def recv(wait_for_one=False):
+    if wait_for_one:
+      stage = 'session reply' if len(sent) == 1 else 'after command'
+    else:
+      stage = 'initial drain' if not sent else 'command drain'
+    frames = []
+    if phase == stage and not observed:
+      frames.append(CanData(escc.ESCC_ADDR, bytes(8), 0))
+      observed.append(stage)
+    if wait_for_one:
+      request = sent[-1].dat
+      response = bytes([2, request[1] + 0x40, request[2] & 0x7f]) + bytes(5)
+      frames.append(CanData(0x7d8, response, 0))
+    return [frames]
+
+  owner.callbacks = (recv, sent.extend)
+  owner.keeper_factory = Mock()
+  try:
+    with pytest.raises(RuntimeError):
+      owner.commit_pending(ci, sources_current=owner.sources_current(ci, t), control_current=True)
+    assert observed == [phase]
+    assert owner.disable_attempted == (phase == 'after command')
+    assert not owner.session_attempted or owner.restored
+    owner.keeper_factory.assert_not_called()
+  finally:
+    owner.close()
 
 
 def test_aol_words_and_independent_buttons():

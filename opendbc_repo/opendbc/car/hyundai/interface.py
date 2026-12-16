@@ -371,7 +371,9 @@ class CarInterface(CarInterfaceBase):
     if niro_requires_factory_cruise(ret, car_fw):
       ret.alphaLongitudinalAvailable = not is_release
       alpha_long = False
-    from opendbc.car.hyundai.escc import detected as escc_detected, eligible as escc_eligible
+    from opendbc.car.hyundai.escc import detected as escc_detected, eligible as escc_eligible, incomplete as escc_incomplete
+    if escc_incomplete(candidate, fingerprint):
+      alpha_long = False
     ret.openpilotLongitudinalControl = not i30 and alpha_long and ret.alphaLongitudinalAvailable and candidate not in legacy_long_cars
     if (candidate in (CAR.KIA_CARNIVAL_2025, CAR.KIA_CARNIVAL_HEV_4TH_GEN) and
         ret.flags & HyundaiFlags.CANFD_ALT_BUTTONS and 0x1aa in fingerprint[CAN.ECAN] and
@@ -530,7 +532,13 @@ class CarInterface(CarInterfaceBase):
         self.CS.stock_cluster_status.update(can_packets)
     if self.CP.carFingerprint == CAR.HYUNDAI_ELANTRA_HEV_2024:
       self.CS.update_refresh_dashboard_limit(can_packets)
+    if self.CS.escc_missed and not self.CS.escc_late:
+      from opendbc.car.hyundai.escc import relaying as escc_relaying
+      self.CS.escc_late = any(escc_relaying(frames) for _, frames in can_packets)
     ret = super().update(can_packets)
+    if self.CS.escc_late:
+      # An interceptor began relaying after fingerprinting. Invalid CAN blocks the deferred radar disable, and engagement, for the drive.
+      ret.canValid = False
     self.CS.finalize_blended_cancel(ret)
     return ret
 

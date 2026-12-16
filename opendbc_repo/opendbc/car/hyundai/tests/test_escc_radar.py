@@ -77,13 +77,14 @@ def test_malformed_frame_reaches_every_poll_phase():
   assert radar_update(ri, t, SCC11_TARGET).points
   t += 20 * MS
   bad = (escc.ESCC_ADDR, interceptor_frame(SCC11_TARGET)[:6], 0)
-  latest = ri.update([(t, [bad])])
+  latest = ri.update([(t - 10 * MS, []), (t, [bad])])
   # Every possible 20 Hz reader phase must see a fault despite new 50 Hz targets.
   for n in range(5):
     if n:
       ret = radar_update(ri, t + n * 10 * MS, SCC11_TARGET) if n % 2 == 0 else ri.update([(t + n * 10 * MS, [])])
       latest = ret if ret is not None else latest
     assert latest.errors.canError and not latest.points
+  assert radar_update(ri, t + EsccLead.MALFORMED_HOLD_NS - 1, SCC11_TARGET).errors.canError
   recovered = radar_update(ri, t + EsccLead.MALFORMED_HOLD_NS, SCC11_TARGET)
   assert not recovered.errors.canError and recovered.points
 
@@ -120,6 +121,7 @@ def test_malformed_batch_stays_faulted_through_timeout(warm):
   valid = (escc.ESCC_ADDR, interceptor_frame(SCC11_TARGET), 0)
   if warm:  # Start with a healthy parser so the timeout must debounce during the fault hold.
     assert ri.update([(t - 20 * MS, [valid])]).points
+    assert ri.update([(t - 10 * MS, [(0x420, SCC11_TARGET, 0)])]) is None
   assert ri.update([(t, [(escc.ESCC_ADDR, valid[1][:7], 0), valid])]).errors.canError
   for n in range(1, 100):
     assert ri.update([(t + n * 10 * MS, [(0x420, SCC11_TARGET, 0)])]).errors.canError

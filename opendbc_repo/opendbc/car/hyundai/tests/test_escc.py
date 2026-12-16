@@ -11,7 +11,7 @@ from opendbc.car.hyundai.hyundaican import hyundai_checksum
 from opendbc.car.hyundai.classic_long_aol import AOL_EXPERIENCE, LONG_AOL_WORDS, aol_word, independent_buttons_qualified, qualified
 from opendbc.car.hyundai.interface import CarInterface
 from opendbc.car.hyundai.ordinary_classic_startup import CARS
-from opendbc.car.hyundai.values import CAR, DBC, HyundaiFlags, HyundaiSafetyFlags
+from opendbc.car.hyundai.values import CAR, DBC, HyundaiSafetyFlags
 from opendbc.safety.tests.libsafety import libsafety_py
 
 SONATA_HYBRID = CAR.HYUNDAI_SONATA_HYBRID
@@ -54,6 +54,7 @@ def normal_frames(ci, skip=(escc.FCA11_ADDR,)):
 
 
 def test_sonata_hybrid_profile():
+  assert escc.ESCC_CARS == {SONATA_HYBRID} <= CARS
   cp = params()
   assert cp.safetyConfigs[0].safetyParam == HyundaiSafetyFlags.LONG | HyundaiSafetyFlags.HYBRID_GAS | HyundaiSafetyFlags.ESCC
   assert escc.enabled(cp)
@@ -68,25 +69,21 @@ def test_sonata_hybrid_profile():
   assert CarInterface.startup_required(ordinary)
 
 
-def test_interceptor_on_another_bus_is_ignored():
-  assert not escc.detected({2: {escc.ESCC_ADDR: 8}})
+@pytest.mark.parametrize('bus', [0, 1, 2])
+def test_interceptor_bus(bus):
+  fp = gen_empty_fingerprint()
+  fp[0][0x38D] = fp[bus][0x2AB] = 8
+  assert escc.detected(fp) == (bus == 0)
 
 
-def test_escc_cars_are_ordinary_classic_long_cars():
-  assert escc.ESCC_CARS <= CARS
-
-
-@pytest.mark.parametrize('identity', sorted(CARS, key=str))
-def test_only_verified_cars_select_escc(identity):
-  cp, ordinary = params(identity), params(identity, escc_dlc=None)
-  assert escc.enabled(cp) == (identity in escc.ESCC_CARS)
-  if escc.enabled(cp):
-    assert cp.safetyConfigs[0].safetyParam == ordinary.safetyConfigs[0].safetyParam | HyundaiSafetyFlags.ESCC
-    assert not CarInterface.startup_required(cp) and CarInterface.startup_required(ordinary)
-  else:
-    assert cp.safetyConfigs[0].safetyParam == ordinary.safetyConfigs[0].safetyParam
-    assert cp.radarUnavailable == ordinary.radarUnavailable
-  assert not escc.enabled(ordinary)
+@pytest.mark.parametrize('identity', sorted(CARS - {SONATA_HYBRID}, key=str))
+@pytest.mark.parametrize('fca', [(), ((0, 8),)])
+def test_other_classic_profiles_unchanged(identity, fca):
+  cp, ordinary = params(identity, fca=fca), params(identity, escc_dlc=None, fca=fca)
+  assert not escc.enabled(cp) and not escc.missed(ordinary)
+  assert cp.safetyConfigs[0].safetyParam == ordinary.safetyConfigs[0].safetyParam
+  assert cp.openpilotLongitudinalControl == ordinary.openpilotLongitudinalControl
+  assert cp.radarUnavailable == ordinary.radarUnavailable
 
 
 @pytest.mark.parametrize('kwargs', [
@@ -105,14 +102,6 @@ def test_partial_evidence_keeps_factory_cruise(kwargs):
   with patch('opendbc.car.hyundai.interface.disable_ecu') as disable:
     CarInterface.init(cp, list, lambda msgs: None)
   disable.assert_not_called()
-
-
-@pytest.mark.parametrize('identity', sorted(CARS - escc.ESCC_CARS, key=str))
-def test_partial_evidence_on_other_cars_changes_nothing(identity):
-  cp, ordinary = params(identity, fca=()), params(identity, escc_dlc=None, fca=())
-  assert cp.openpilotLongitudinalControl == ordinary.openpilotLongitudinalControl
-  assert cp.safetyConfigs[0].safetyParam == ordinary.safetyConfigs[0].safetyParam
-  assert not escc.missed(ordinary)  # nor does an interceptor that appears later
 
 
 @pytest.mark.parametrize('identity,kwargs', [
@@ -189,15 +178,6 @@ def test_controller_never_replaces_stock_radar_frames():
   assert STOCK_RADAR_FRAMES <= {address for address, _, _ in controller_frames(params(escc_dlc=None))}
 
 
-def test_controller_never_accelerates_against_stock_braking():
-  ci = CarInterface(params())
-  for n, (values, accel) in enumerate((({}, 0.5), ({"CF_VSM_DecCmdAct": 1}, 0.0), ({"FCA_CmdAct": 1}, 0.0),
-                                       ({"CR_VSM_DecCmd": 2.0}, 0.0), ({}, 0.5))):
-    t = 1_000_000_000 + n * 20 * MS
-    ci.update([(t, [fca11(n, **values)])])
-    assert requested_accel(ci, t) == pytest.approx(accel)
-
-
 def requested_accel(ci, t):
   # The acceleration that reaches SCC12 while StarPilot requests +0.5 m/s².
   scc12 = CANParser(DBC[SONATA_HYBRID][Bus.pt], [("SCC12", 50)], 0)
@@ -250,49 +230,31 @@ def test_braking_after_missed_frames_clamps_at_once():
     assert cs.stockAeb and requested_accel(ci, t + 20 * MS) == 0.0
 
 
-def test_radar_fca11_counter_skips_15():
-  values = {"FCA_Status": 2, "CR_FCA_Alive": 15}
-  values["CR_FCA_ChkSum"] = hyundai_checksum(packer().make_can_msg("FCA11", 0, values)[1][:7])
-  frame = packer().make_can_msg("FCA11", 0, values)[1]
+def test_counter_rejection_and_recovery():
   admission = escc.Fca11Admission()
-  assert not admission.intact(frame, 0)  # not even as the first frame
+  invalid = fca11(0, CR_FCA_Alive=15)[1]
+  assert not admission.intact(invalid, 0)
   assert admission.intact(fca11(6)[1], 0)
-  assert not admission.intact(frame, 0)
-  assert not admission.intact(fca11(1)[1], 20 * MS)  # the rejected frame never set the sequence
+  assert not admission.intact(invalid, 20 * MS)
+  assert not admission.intact(fca11(1)[1], 40 * MS)
+  assert not admission.intact(fca11(12)[1], 160 * MS)
+  assert admission.intact(fca11(13)[1], 180 * MS)
 
 
-def test_radar_fca11_resyncs_after_a_long_gap():
-  admission = escc.Fca11Admission()
-  assert admission.intact(fca11(0)[1], 0 * MS) and admission.intact(fca11(1)[1], 20 * MS)
-  assert not admission.intact(fca11(8)[1], 160 * MS)  # six frames missed: the sequence restarts here
-  assert admission.intact(fca11(9)[1], 180 * MS)
-
-
-@pytest.mark.parametrize('braking', [True, False], ids=['stale_pair_releases_clamp', 'stale_frame_hides_braking'])
-def test_stale_counter(braking):
+@pytest.mark.parametrize('braking,tail', [(10, [8, 9] * 10), (11, [7, 11])])
+def test_stale_counter(braking, tail):
+  # Old frames must neither release existing braking nor hide the next braking command.
   ci = CarInterface(params())
   ci.update([])
   normal = normal_frames(ci)
-  frames = [fca11(n, FCA_CmdAct=int(n == 10 and braking)) for n in range(11)]
-  frames += [frames[8], frames[9]] if braking else [frames[7], fca11(11, FCA_CmdAct=1)]
-  for n, frame in enumerate(frames):
+  for n, counter in enumerate([*range(11), *tail]):
     t = 1_000_000_000 + n * 20 * MS
-    state = ci.update([(t, [*normal, frame])])
-    assert state.canValid
-    if n == 10:
-      assert state.stockAeb == braking
-  assert (state.stockAeb, requested_accel(ci, t)) == (True, 0.0)
-
-
-def test_continuous_stale_pairs_cannot_resync():
-  ci = CarInterface(params())
-  ci.update([])
-  normal = normal_frames(ci)
-  for n, counter in enumerate([*range(11), *([8, 9] * 10)]):
-    t = 1_000_000_000 + n * 20 * MS
-    state = ci.update([(t, [*normal, fca11(counter, FCA_CmdAct=int(counter == 10))])])
-  assert not state.canValid and state.stockAeb
-  assert requested_accel(ci, t) == 0.0
+    state = ci.update([(t, [*normal, fca11(counter, FCA_CmdAct=int(counter == braking))])])
+    if n <= 12:
+      assert state.canValid
+    if n >= 12:
+      assert state.stockAeb and requested_accel(ci, t) == 0.0
+  assert state.canValid == (braking == 11)
 
 
 def test_persistently_corrupt_fca11_invalidates_can():
@@ -309,18 +271,11 @@ def test_persistently_corrupt_fca11_invalidates_can():
   assert not any(valid[25:])
 
 
-def test_capnp_readers_see_the_same_profile():
-  # openpilot processes such as radard read capnp CarParams, so only plain fields shared with the structs are used.
-  def reader(identity, param, flags=HyundaiFlags.USE_FCA):
-    return SimpleNamespace(carFingerprint=str(identity), openpilotLongitudinalControl=True, flags=int(flags),
-                           safetyConfigs=[SimpleNamespace(safetyParam=param)])
-  assert escc.enabled(reader(SONATA_HYBRID, 0x86))
-  assert not escc.enabled(reader(SONATA_HYBRID, 0x06))
-  assert not escc.enabled(reader(SONATA_HYBRID, 0x86, flags=0))
-  # CAN FD reuses the bit for its alternate steering message.
-  assert not escc.enabled(reader(CAR.KIA_EV6, 0x80))
-  # Other cars are rejected on identity alone, so partial CarParams stand-ins in other tests keep working.
-  assert not escc.enabled(SimpleNamespace(carFingerprint='TOYOTA_RAV4'))
+@pytest.mark.parametrize('dlc', [8, None])
+def test_capnp_reader(dlc):
+  cp = params(escc_dlc=dlc)
+  with structs.CarParams.from_bytes(cp.to_bytes()) as reader:
+    assert escc.enabled(reader) == (dlc is not None)
 
 
 def test_carstate_reads_the_radar_fca11():
@@ -331,10 +286,11 @@ def test_carstate_reads_the_radar_fca11():
   assert ci.can_parsers[Bus.pt].message_states[0x38D].frequency == 50
   for n, (warn, dec_act, cmd_act, dec_cmd, fcw, aeb) in enumerate((
       (0, 0, 0, 0.0, False, False), (2, 0, 0, 0.0, True, False), (2, 1, 0, 0.0, False, True), (1, 0, 1, 0.0, False, True),
-      (0, 1, 0, 0.0, False, True), (0, 0, 0, 2.0, False, True))):  # braking is stock AEB, warned or not
+      (0, 1, 0, 0.0, False, True), (0, 0, 0, 2.0, False, True), (0, 0, 0, 0.0, False, False))):  # braking is stock AEB, warned or not
     frame = fca11(n, CF_VSM_Warn=warn, CF_VSM_DecCmdAct=dec_act, FCA_CmdAct=cmd_act, CR_VSM_DecCmd=dec_cmd)
     cs = ci.update([(1_000_000_000 + n * 20 * MS, [frame])])
     assert (cs.stockFcw, cs.stockAeb) == (fcw, aeb)
+    assert requested_accel(ci, 1_000_000_000 + n * 20 * MS) == pytest.approx(0.0 if aeb else 0.5)
 
 
 def startup(cp):

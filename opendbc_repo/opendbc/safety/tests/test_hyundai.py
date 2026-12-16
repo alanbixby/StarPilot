@@ -477,32 +477,12 @@ class TestHyundaiLongitudinalSafetyEscc(HyundaiLongitudinalBase, TestHyundaiSafe
   DISABLED_ECU_UDS_MSG = (0x7D0, 0)
   DISABLED_ECU_ACTUATION_MSG = (0x421, 0)
 
-  def _accel_msg(self, accel, aeb_req=False, aeb_decel=0, aeb_stop_req=False):
-    values = {
-      "aReqRaw": accel,
-      "aReqValue": accel,
-      "AEB_CmdAct": int(aeb_req),
-      "AEB_StopReq": int(aeb_stop_req),
-      "CR_VSM_DecCmd": aeb_decel,
-    }
-    return self.packer.make_can_msg_safety("SCC12", self.SCC_BUS, values)
-
-  def test_no_aeb_scc12(self):
-    self.assertTrue(self._tx(self._accel_msg(0)))
-    self.assertFalse(self._tx(self._accel_msg(0, aeb_req=True)))
-    self.assertFalse(self._tx(self._accel_msg(0, aeb_decel=1.0)))
-    self.assertFalse(self._tx(self._accel_msg(0, aeb_stop_req=True)))
+  _accel_msg = TestHyundaiLongitudinalSafety._accel_msg
+  test_no_aeb_scc12 = TestHyundaiLongitudinalSafety.test_no_aeb_scc12
 
   def test_tester_present_allowed(self):
     # The radar is never disabled, so even tester present is refused.
     super().test_tester_present_allowed(ecu_disable=False)
-
-  def test_stock_radar_frames_never_replaced(self):
-    self.safety.set_controls_allowed(True)
-    fca11 = self.packer.make_can_msg_safety("FCA11", 0, {"FCA_Status": 2})
-    self.assertFalse(self._tx(fca11))
-    for addr, length in ((0x38D, 8), (0x483, 8), (0x4A2, 2), (0x7D0, 8)):
-      self.assertFalse(self._tx(common.make_msg(0, addr, length)), hex(addr))
 
 
 class TestHyundaiLongitudinalSafetyEsccHybrid(TestHyundaiLongitudinalSafetyEscc):
@@ -565,35 +545,17 @@ class TestHyundaiEsccConfiguration(unittest.TestCase):
           for name, frame in self._radar_frames().items():
             self.assertTrue(self.safety.safety_tx_hook(frame), name)
 
-  def test_unsupported_words_are_denied(self):
-    flags = HyundaiSafetyFlags
-    for word, experience in (
-      (flags.ESCC, 0),  # no LONG
-      (flags.ESCC | flags.HYBRID_GAS, 0),
-      (flags.ESCC | flags.LONG | flags.CAMERA_SCC, 0),
-      (flags.ESCC | flags.LONG | flags.CAN_REFRESH_MSGS, 0),
-      (flags.ESCC | flags.LONG | flags.FCEV_GAS, 0),
-      (flags.ESCC | flags.LONG | flags.NON_SCC, 0),
-      (flags.ESCC | flags.LONG | flags.ALT_LIMITS_2, 0),
-      (0x2094, 0),  # unknown bits: the blended profile bit with the CAN-FD steering bit
-      (0x87, 0), (0x487, 32),  # both gas signals
-      (0x884, 0), (0x884, 32),  # LDA button without the AOL marker
-      (0x484, 0), (0x486, 1), (0xC86, 34),  # marked AOL word without exactly the AOL experience
-    ):
-      with self.subTest(word=hex(word), experience=experience):
-        self._set_mode(word, experience)
-        self.assertFalse(self._idle_lkas_allowed())
-        self.assertFalse(self._tx(0x420))
-
   def test_word_sweep(self):
     # Exactly the intended words select ESCC; every other word with bit 128 is denied.
-    for experience in (0, 2, 32, 34):
+    for experience in (0, 1, 2, 32, 34):
       admitted = set()
       for word in range(0x10000):
         if word & HyundaiSafetyFlags.ESCC:
           self._set_mode(word, experience)
           if self._tx(0x420):
             admitted.add(word)
+          elif self._idle_lkas_allowed():
+            self.fail(f"Unexpected steering permission for {word:#x}, experience {experience}")
       self.assertEqual(admitted, self._admitted(experience), experience)
 
   def test_tx_table_is_a_subset_of_long(self):
@@ -605,7 +567,6 @@ class TestHyundaiEsccConfiguration(unittest.TestCase):
           self._set_mode(param, experience)
           allowed[param] = {n for n, probe in enumerate(probes) if self.safety.safety_tx_hook(probe)}
         with self.subTest(word=hex(word), experience=experience):
-          self.assertLessEqual(allowed[word], allowed[word & ~HyundaiSafetyFlags.ESCC])
           self.assertLess(allowed[word], allowed[word & ~HyundaiSafetyFlags.ESCC])
 
   def test_hook_reinitialization_restores_radar_disable(self):

@@ -68,6 +68,8 @@ def test_sonata_hybrid_profile():
   assert not escc.enabled(ordinary)
   assert ordinary.radarUnavailable
   assert CarInterface.startup_required(ordinary)
+  cp.safetyConfigs = [cp.safetyConfigs[0], cp.safetyConfigs[0]]
+  assert not escc.enabled(cp)
 
 
 @pytest.mark.parametrize('bus', [0, 1, 2])

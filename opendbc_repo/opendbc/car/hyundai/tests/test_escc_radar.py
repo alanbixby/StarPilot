@@ -113,10 +113,13 @@ def test_radar_reports_a_missing_interceptor_frame():
   assert len(radar_update(ri, t + 1_500 * MS, scc11(30.0, -1.0)).points) == 1
 
 
-def test_malformed_batch_stays_faulted_through_timeout():
+@pytest.mark.parametrize('warm', [False, True])
+def test_malformed_batch_stays_faulted_through_timeout(warm):
   ri = RadarInterface(params())
   t = 1_000_000_000
   valid = (escc.ESCC_ADDR, interceptor_frame(SCC11_TARGET), 0)
+  if warm:  # Start with a healthy parser so the timeout must debounce during the fault hold.
+    assert ri.update([(t - 20 * MS, [valid])]).points
   assert ri.update([(t, [(escc.ESCC_ADDR, valid[1][:7], 0), valid])]).errors.canError
   for n in range(1, 100):
     assert ri.update([(t + n * 10 * MS, [(0x420, SCC11_TARGET, 0)])]).errors.canError

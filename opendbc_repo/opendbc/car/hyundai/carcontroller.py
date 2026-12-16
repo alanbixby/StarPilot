@@ -272,6 +272,9 @@ class CarController(CarControllerBase):
       stopping = self.ioniq6_accel_request.stopping
     if self.g90_longitudinal is not None:
       accel = self.g90_longitudinal.update(accel, CS.out.vEgo, actuators.longControlState, self.CP.openpilotLongitudinalControl)
+    if self.escc and CS.stock_fca_braking:
+      # Never request acceleration while the radar's FCA11 commands braking, with or without a warning.
+      accel = min(accel, 0.0)
     set_speed_in_units = hud_control.setSpeed * (CV.MS_TO_KPH if CS.is_metric else CV.MS_TO_MPH)
 
     can_sends = []

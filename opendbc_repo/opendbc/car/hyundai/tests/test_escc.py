@@ -7,6 +7,7 @@ from opendbc.can import CANPacker, CANParser
 from opendbc.car import Bus, gen_empty_fingerprint, structs
 from opendbc.car.can_definitions import CanData
 from opendbc.car.hyundai import escc
+from opendbc.car.hyundai.hyundaican import hyundai_checksum
 from opendbc.car.hyundai.classic_long_aol import AOL_EXPERIENCE, LONG_AOL_WORDS, aol_word, independent_buttons_qualified, qualified
 from opendbc.car.hyundai.interface import CarInterface
 from opendbc.car.hyundai.ordinary_classic_startup import CARS
@@ -17,6 +18,8 @@ SONATA_HYBRID = CAR.HYUNDAI_SONATA_HYBRID
 STOCK_RADAR_FRAMES = {0x38D, 0x483, 0x4A2, 0x7D0}  # FCA11, FCA12, FRT_RADAR11, radar UDS
 SCC_FRAMES = {0x420, 0x421, 0x50A, 0x389}
 
+# Consecutive FCA11 from a 2023 Sonata Hybrid's radar, CR_FCA_Alive 13, 14, 0 and 1: each frame carries its CRC8.
+FCA11_RADAR = [bytes.fromhex(h) for h in ("00004900e87ffe45", "00004900f07ffe51", "00004900807ffe19", "00004900887ffe15")]
 MS = 1_000_000
 PACKERS = {}
 
@@ -36,10 +39,18 @@ def packer(dbc_name=DBC[SONATA_HYBRID][Bus.pt]):
   return PACKERS.setdefault(dbc_name, CANPacker(dbc_name))
 
 
-def normal_frames(ci):
-  # One frame of every message the car interface has read so far.
+def fca11(n, **values):
+  """The radar's FCA11, with its alive counter and checksum."""
+  values = {"FCA_Status": 2, "CR_FCA_Alive": n % escc.FCA11_ALIVE_MOD, **values}
+  dat = packer().make_can_msg("FCA11", 0, values)[1]
+  values["CR_FCA_ChkSum"] = hyundai_checksum(dat[:7])
+  return packer().make_can_msg("FCA11", 0, values)
+
+
+def normal_frames(ci, skip=(escc.FCA11_ADDR,)):
+  # One frame of every message the car interface has read so far. The radar's FCA11 needs its counter and checksum.
   return [packer(parser.dbc_name).make_can_msg(state.name, parser.bus, {})
-          for parser in ci.can_parsers.values() for state in parser.message_states.values()]
+          for parser in ci.can_parsers.values() for state in parser.message_states.values() if state.address not in skip]
 
 
 def test_sonata_hybrid_profile():
@@ -178,6 +189,126 @@ def test_controller_never_replaces_stock_radar_frames():
   assert STOCK_RADAR_FRAMES <= {address for address, _, _ in controller_frames(params(escc_dlc=None))}
 
 
+def test_controller_never_accelerates_against_stock_braking():
+  ci = CarInterface(params())
+  for n, (values, accel) in enumerate((({}, 0.5), ({"CF_VSM_DecCmdAct": 1}, 0.0), ({"FCA_CmdAct": 1}, 0.0),
+                                       ({"CR_VSM_DecCmd": 2.0}, 0.0), ({}, 0.5))):
+    t = 1_000_000_000 + n * 20 * MS
+    ci.update([(t, [fca11(n, **values)])])
+    assert requested_accel(ci, t) == pytest.approx(accel)
+
+
+def requested_accel(ci, t):
+  # The acceleration that reaches SCC12 while StarPilot requests +0.5 m/s².
+  scc12 = CANParser(DBC[SONATA_HYBRID][Bus.pt], [("SCC12", 50)], 0)
+  cc = structs.CarControl(enabled=True, latActive=True, longActive=True)
+  cc.actuators.accel = 0.5
+  for frame in range(2):  # SCC12 goes out every other frame
+    actuators, sent = ci.CC.update(cc.as_reader(), ci.CS, t + frame * 10 * MS)
+    scc12.update([(t, [msg for msg in sent if msg[0] == 0x421])])
+  assert actuators.accel == pytest.approx(scc12.vl["SCC12"]["aReqValue"])
+  return actuators.accel
+
+
+def test_radar_fca11_format():
+  admission = escc.Fca11Admission()
+  assert all(admission.intact(dat, n * 20 * MS) for n, dat in enumerate(FCA11_RADAR))  # across the counter's wrap from 14 to 0
+  assert all(admission.intact(fca11(n)[1], (n + 2) * 20 * MS) for n in range(2, 40))
+  # Copies on other buses, a frame behind, are left alone and do not disturb the radar's counter.
+  packets = [(n, [(escc.FCA11_ADDR, dat, 0)] + ([(escc.FCA11_ADDR, FCA11_RADAR[n - 1], 2)] if n else []))
+             for n, dat in enumerate(FCA11_RADAR)]
+  assert escc.Fca11Admission().filter(packets) == packets
+
+
+@pytest.mark.parametrize('corrupt', ['checksum', 'truncated', 'repeated', 'stale', 'same batch'])
+def test_corrupt_fca11_keeps_the_clamp(corrupt):
+  # The radar commands braking, and a frame that is not intact then reports that braking has ended.
+  ci = CarInterface(params())
+  t = 1_000_000_000
+  ci.update([(t, [fca11(0)])])
+  braking = fca11(1, FCA_CmdAct=1)
+  address, dat, bus = fca11(2)
+  frames = {'checksum': [(address, dat[:7] + bytes([dat[7] ^ 1]), bus)], 'truncated': [(address, dat[:7], bus)],
+            'repeated': [fca11(1)], 'stale': [fca11(0)], 'same batch': [braking, (address, dat[:7] + bytes([dat[7] ^ 1]), bus)]}[corrupt]
+  if corrupt != 'same batch':
+    assert ci.update([(t + 20 * MS, [braking])]).stockAeb
+  cs = ci.update([(t + 40 * MS, frames)])
+  assert cs.stockAeb and requested_accel(ci, t + 40 * MS) == 0.0
+  # The next intact frames are admitted again.
+  cs = ci.update([(t + 60 * MS, [fca11(3)])])
+  cs = ci.update([(t + 80 * MS, [fca11(4)])])
+  assert not cs.stockAeb and requested_accel(ci, t + 80 * MS) == pytest.approx(0.5)
+
+
+def test_braking_after_missed_frames_clamps_at_once():
+  # The host misses up to two frames, and the radar starts braking in the next one.
+  for missed in (1, 2):
+    ci = CarInterface(params())
+    t = 1_000_000_000
+    ci.update([(t, [fca11(0)])])
+    cs = ci.update([(t + 20 * MS, [fca11(1 + missed, FCA_CmdAct=1)])])
+    assert cs.stockAeb and requested_accel(ci, t + 20 * MS) == 0.0
+
+
+def test_radar_fca11_counter_skips_15():
+  values = {"FCA_Status": 2, "CR_FCA_Alive": 15}
+  values["CR_FCA_ChkSum"] = hyundai_checksum(packer().make_can_msg("FCA11", 0, values)[1][:7])
+  frame = packer().make_can_msg("FCA11", 0, values)[1]
+  admission = escc.Fca11Admission()
+  assert not admission.intact(frame, 0)  # not even as the first frame
+  assert admission.intact(fca11(6)[1], 0)
+  assert not admission.intact(frame, 0)
+  assert not admission.intact(fca11(1)[1], 20 * MS)  # the rejected frame never set the sequence
+
+
+def test_radar_fca11_resyncs_after_a_long_gap():
+  admission = escc.Fca11Admission()
+  assert admission.intact(fca11(0)[1], 0 * MS) and admission.intact(fca11(1)[1], 20 * MS)
+  assert not admission.intact(fca11(8)[1], 160 * MS)  # six frames missed: the sequence restarts here
+  assert admission.intact(fca11(9)[1], 180 * MS)
+
+
+@pytest.mark.parametrize('braking', [True, False], ids=['stale_pair_releases_clamp', 'stale_frame_hides_braking'])
+def test_stale_counter(braking):
+  ci = CarInterface(params())
+  ci.update([])
+  normal = normal_frames(ci)
+  frames = [fca11(n, FCA_CmdAct=int(n == 10 and braking)) for n in range(11)]
+  frames += [frames[8], frames[9]] if braking else [frames[7], fca11(11, FCA_CmdAct=1)]
+  for n, frame in enumerate(frames):
+    t = 1_000_000_000 + n * 20 * MS
+    state = ci.update([(t, [*normal, frame])])
+    assert state.canValid
+    if n == 10:
+      assert state.stockAeb == braking
+  assert (state.stockAeb, requested_accel(ci, t)) == (True, 0.0)
+
+
+def test_continuous_stale_pairs_cannot_resync():
+  ci = CarInterface(params())
+  ci.update([])
+  normal = normal_frames(ci)
+  for n, counter in enumerate([*range(11), *([8, 9] * 10)]):
+    t = 1_000_000_000 + n * 20 * MS
+    state = ci.update([(t, [*normal, fca11(counter, FCA_CmdAct=int(counter == 10))])])
+  assert not state.canValid and state.stockAeb
+  assert requested_accel(ci, t) == 0.0
+
+
+def test_persistently_corrupt_fca11_invalidates_can():
+  ci = CarInterface(params())
+  ci.update([])
+  normal = normal_frames(ci)
+  t = 1_000_000_000
+  for n in range(10):
+    assert ci.update([(t + n * 20 * MS, [*normal, fca11(n)])]).canValid
+  address, dat, bus = fca11(10)
+  corrupt = (address, dat[:7] + bytes([dat[7] ^ 1]), bus)
+  valid = [ci.update([(t + 180 * MS + n * 10 * MS, [*normal, corrupt])]).canValid for n in range(1, 31)]
+  assert all(valid[:20])  # FCA11's 200 ms timeout
+  assert not any(valid[25:])
+
+
 def test_capnp_readers_see_the_same_profile():
   # openpilot processes such as radard read capnp CarParams, so only plain fields shared with the structs are used.
   def reader(identity, param, flags=HyundaiFlags.USE_FCA):
@@ -190,6 +321,20 @@ def test_capnp_readers_see_the_same_profile():
   assert not escc.enabled(reader(CAR.KIA_EV6, 0x80))
   # Other cars are rejected on identity alone, so partial CarParams stand-ins in other tests keep working.
   assert not escc.enabled(SimpleNamespace(carFingerprint='TOYOTA_RAV4'))
+
+
+def test_carstate_reads_the_radar_fca11():
+  cp = params()
+  ci = CarInterface(cp)
+  assert ci.CS.escc
+  # Registered up front, so losing the radar's FCA11 invalidates CAN within 200 ms.
+  assert ci.can_parsers[Bus.pt].message_states[0x38D].frequency == 50
+  for n, (warn, dec_act, cmd_act, dec_cmd, fcw, aeb) in enumerate((
+      (0, 0, 0, 0.0, False, False), (2, 0, 0, 0.0, True, False), (2, 1, 0, 0.0, False, True), (1, 0, 1, 0.0, False, True),
+      (0, 1, 0, 0.0, False, True), (0, 0, 0, 2.0, False, True))):  # braking is stock AEB, warned or not
+    frame = fca11(n, CF_VSM_Warn=warn, CF_VSM_DecCmdAct=dec_act, FCA_CmdAct=cmd_act, CR_VSM_DecCmd=dec_cmd)
+    cs = ci.update([(1_000_000_000 + n * 20 * MS, [frame])])
+    assert (cs.stockFcw, cs.stockAeb) == (fcw, aeb)
 
 
 def startup(cp):
@@ -207,7 +352,7 @@ def test_late_interceptor_blocks_the_radar_disable():
   owner, ci = startup(params(escc_dlc=None))
   assert ci.CS.escc_missed
   t = owner.floor_ns
-  normal = normal_frames(ci)
+  normal = normal_frames(ci, skip=())
   assert ci.update([(t + 10 * MS, normal)]).canValid and owner.sources_current(ci, t + 10 * MS)
   # The interceptor starts relaying before the takeover.
   cs = ci.update([(t + 20 * MS, [*normal, (escc.ESCC_ADDR, bytes(8), 0)])])
@@ -227,7 +372,7 @@ def test_interceptor_frames_never_invalidate_other_profiles(kwargs):
   ci.update([])
   normal = normal_frames(ci)
   for n in range(10):
-    cs = ci.update([(1_000_000_000 + n * 20 * MS, [*normal, (escc.ESCC_ADDR, bytes(8), 0)])])
+    cs = ci.update([(1_000_000_000 + n * 20 * MS, [*normal, fca11(n), (escc.ESCC_ADDR, bytes(8), 0)])])
   assert cs.canValid
 
 
@@ -235,7 +380,7 @@ def test_interceptor_frames_never_invalidate_other_profiles(kwargs):
 def test_diagnostic_window(phase):
   owner, ci = startup(params(escc_dlc=None))
   t = owner.floor_ns + 10 * MS
-  assert ci.update([(t, normal_frames(ci))]).canValid and owner.sources_current(ci, t)
+  assert ci.update([(t, normal_frames(ci, skip=()))]).canValid and owner.sources_current(ci, t)
   sent = []
   observed = []
 

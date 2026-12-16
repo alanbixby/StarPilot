@@ -532,6 +532,8 @@ class CarInterface(CarInterfaceBase):
         self.CS.stock_cluster_status.update(can_packets)
     if self.CP.carFingerprint == CAR.HYUNDAI_ELANTRA_HEV_2024:
       self.CS.update_refresh_dashboard_limit(can_packets)
+    if self.CS.escc_fca11 is not None:
+      can_packets = self.CS.escc_fca11.filter(can_packets)
     if self.CS.escc_missed and not self.CS.escc_late:
       from opendbc.car.hyundai.escc import relaying as escc_relaying
       self.CS.escc_late = any(escc_relaying(frames) for _, frames in can_packets)

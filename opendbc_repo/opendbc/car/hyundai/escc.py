@@ -15,6 +15,10 @@ ESCC_ADDR = 0x2AB
 ESCC_LEN = 8
 FCA11_ADDR = 0x38D
 FCA11_LEN = 8
+# The Sonata Hybrid's radar signs each FCA11 with CRC8 and counts CR_FCA_Alive 0-14 (route 228).
+FCA11_ALIVE_MOD = 15
+# A frame may follow up to two the host missed, so braking that starts across the gap still clamps at once.
+FCA11_MAX_ALIVE_STEP = 3
 # Ordinary classic radar-SCC cars verified with an interceptor. Others need their own vehicle evidence.
 ESCC_CARS = frozenset({CAR.HYUNDAI_SONATA_HYBRID})
 
@@ -48,3 +52,35 @@ def missed(cp) -> bool:
 
 def relaying(frames) -> bool:
   return any(addr == ESCC_ADDR and src == 0 for addr, _, src in frames)
+
+
+class Fca11Admission:
+  """Passes on only the radar's intact FCA11 frames.
+
+  A corrupt, repeated or stale frame would otherwise refresh stock AEB and could release the braking clamp.
+  Without intact frames, FCA11 times out and invalidates CAN.
+  """
+  def __init__(self, bus=0):
+    from opendbc.car.hyundai.hyundaican import hyundai_checksum  # hyundaican imports this module
+    self.checksum = hyundai_checksum
+    self.bus = bus
+    self.alive = None
+    self.last_seen_ns = None
+
+  def intact(self, dat, now_ns) -> bool:
+    if len(dat) != FCA11_LEN or self.checksum(dat[:7]) != dat[7]:
+      return False
+    alive = (dat[4] >> 3) & 0xF  # CR_FCA_Alive
+    if alive >= FCA11_ALIVE_MOD:
+      return False
+    advanced = self.alive is None or 0 < (alive - self.alive) % FCA11_ALIVE_MOD <= FCA11_MAX_ALIVE_STEP
+    # A rejected counter must not move the reference for the next frame. Re-seed only
+    # after an actual gap in the 50 Hz stream, never on a continuous stale sequence.
+    gap = self.last_seen_ns is not None and now_ns - self.last_seen_ns > FCA11_MAX_ALIVE_STEP * 20_000_000
+    self.last_seen_ns = now_ns
+    if advanced or gap:
+      self.alive = alive
+    return advanced
+
+  def filter(self, can_packets):
+    return [(t, [f for f in frames if f[0] != FCA11_ADDR or f[2] != self.bus or self.intact(f[1], t)]) for t, frames in can_packets]

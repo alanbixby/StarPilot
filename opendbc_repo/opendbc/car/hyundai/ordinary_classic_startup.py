@@ -6,7 +6,7 @@ from opendbc.can.parser import MAX_BAD_COUNTER
 from opendbc.car.hyundai.classic_long_aol import CLASSIC_LONG_IDS, qualified, ordinary_word, aol_word
 from opendbc.car.hyundai.classic_scc_aol import qualified as stock_qualified, stock_word, aol_word as stock_aol_word
 from opendbc.car.hyundai.ecu_continuity import ContinuousECUStartup
-from opendbc.car.hyundai.ecu_startup import Outcome, stock_copy
+from opendbc.car.hyundai.ecu_startup import DisableAborted, Outcome, stock_copy
 from opendbc.car.hyundai.g90_startup import G90Startup
 from opendbc.car.hyundai.values import CAR, HyundaiFlags
 
@@ -14,7 +14,9 @@ CARS = CLASSIC_LONG_IDS - {CAR.GENESIS_G90}
 
 
 def required(cp):
-  return cp.carFingerprint in CARS and cp.openpilotLongitudinalControl
+  from opendbc.car.hyundai.escc import enabled as escc_enabled
+  # The ESCC interceptor keeps the radar online; no radar disable is sent.
+  return cp.carFingerprint in CARS and cp.openpilotLongitudinalControl and not escc_enabled(cp)
 
 
 class OrdinaryClassicStartup(G90Startup):
@@ -23,6 +25,19 @@ class OrdinaryClassicStartup(G90Startup):
       raise ValueError('Exact unmarked classic LONG configuration required before publication')
     ContinuousECUStartup.__init__(self, cp, callbacks, address=0x7D0, bus=0, label='Classic LONG')
     self.stock_cp = stock_copy(cp)
+
+  def _disable(self, can_recv, can_send, *, bus, addr, com_cont_req):
+    from opendbc.car.hyundai.escc import missed, relaying
+
+    # The diagnostic query drains the same socket as CarInterface, including before each send.
+    # Watch those batches too. Restoration must still be able to read the original socket.
+    def guarded_recv(*args, **kwargs):
+      packets = can_recv(*args, **kwargs)
+      if any(relaying(frames) for frames in packets):
+        raise DisableAborted("ESCC appeared during classic radar takeover")
+      return packets
+
+    return super()._disable(guarded_recv if missed(self.cp) else can_recv, can_send, bus=bus, addr=addr, com_cont_req=com_cont_req)
 
   def continuity_required(self):
     return required(self.cp)

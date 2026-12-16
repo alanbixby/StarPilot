@@ -371,6 +371,9 @@ class CarInterface(CarInterfaceBase):
     if niro_requires_factory_cruise(ret, car_fw):
       ret.alphaLongitudinalAvailable = not is_release
       alpha_long = False
+    from opendbc.car.hyundai.escc import detected as escc_detected, eligible as escc_eligible, incomplete as escc_incomplete
+    if escc_incomplete(candidate, fingerprint):
+      alpha_long = False
     ret.openpilotLongitudinalControl = not i30 and alpha_long and ret.alphaLongitudinalAvailable and candidate not in legacy_long_cars
     if (candidate in (CAR.KIA_CARNIVAL_2025, CAR.KIA_CARNIVAL_HEV_4TH_GEN) and
         ret.flags & HyundaiFlags.CANFD_ALT_BUTTONS and 0x1aa in fingerprint[CAN.ECAN] and
@@ -485,6 +488,9 @@ class CarInterface(CarInterfaceBase):
       ret.minSteerSpeed = 0.0
       ret.safetyConfigs = [get_safety_config(structs.CarParams.SafetyModel.hyundai, 0x6200)]
 
+    if escc_detected(fingerprint) and escc_eligible(ret):
+      ret.safetyConfigs[-1].safetyParam |= HyundaiSafetyFlags.ESCC.value
+
     return ret
 
   def finalize_aol_configuration(self):
@@ -526,7 +532,15 @@ class CarInterface(CarInterfaceBase):
         self.CS.stock_cluster_status.update(can_packets)
     if self.CP.carFingerprint == CAR.HYUNDAI_ELANTRA_HEV_2024:
       self.CS.update_refresh_dashboard_limit(can_packets)
+    if self.CS.escc_fca11 is not None:
+      can_packets = self.CS.escc_fca11.filter(can_packets)
+    if self.CS.escc_missed and not self.CS.escc_late:
+      from opendbc.car.hyundai.escc import relaying as escc_relaying
+      self.CS.escc_late = any(escc_relaying(frames) for _, frames in can_packets)
     ret = super().update(can_packets)
+    if self.CS.escc_late:
+      # An interceptor began relaying after fingerprinting. Invalid CAN blocks the deferred radar disable, and engagement, for the drive.
+      ret.canValid = False
     self.CS.finalize_blended_cancel(ret)
     return ret
 
@@ -537,8 +551,9 @@ class CarInterface(CarInterfaceBase):
       communication_control = bytes([uds.SERVICE_TYPE.COMMUNICATION_CONTROL, 0x80 | uds.CONTROL_TYPE.DISABLE_RX_DISABLE_TX, uds.MESSAGE_TYPE.NORMAL])
 
     from opendbc.car.hyundai.adas_drv_interceptor import qualified as interceptor_qualified
+    from opendbc.car.hyundai.escc import enabled as escc_enabled
     if (CP.openpilotLongitudinalControl and CP.carFingerprint != CAR.KIA_RAY_EV and not interceptor_qualified(CP) and
-        not (CP.flags & (HyundaiFlags.CANFD_CAMERA_SCC | HyundaiFlags.CAMERA_SCC))):
+        not escc_enabled(CP) and not (CP.flags & (HyundaiFlags.CANFD_CAMERA_SCC | HyundaiFlags.CAMERA_SCC))):
       addr, bus = 0x7d0, CanBus(CP).ECAN if CP.flags & HyundaiFlags.CANFD else 0
       if CP.flags & HyundaiFlags.CANFD_LKA_STEER_MSG.value:
         addr, bus = 0x730, CanBus(CP).ECAN

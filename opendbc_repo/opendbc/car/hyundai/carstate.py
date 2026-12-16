@@ -23,6 +23,7 @@ from opendbc.can import CANDefine, CANParser
 from opendbc.car import Bus, create_button_events, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.hyundai.hyundaicanfd import CanBus
+from opendbc.car.hyundai.escc import Fca11Admission, enabled as escc_enabled, missed as escc_missed
 from opendbc.car.hyundai.non_scc_aol import NonSccLkasSources, early_kona_ev_label_profile, qualified as qualified_non_scc
 from opendbc.car.hyundai.gv70_camera_lead import GV70CameraLead, eligible as gv70_lead_eligible
 from opendbc.car.hyundai.ioniq6_bsm import CORNER_MAX_AGE_NS, Ioniq6BlindspotSources
@@ -72,6 +73,12 @@ class CarState(CarStateBase):
     self.kona_label_pedal_guard = CP.carFingerprint == CAR.HYUNDAI_KONA_EV_2023_NON_SCC or early_kona_ev_label_profile(CP)
     self.non_scc_cruise_signals = (get_non_scc_cruise_signals(CP.flags, CP.carFingerprint, CP.carFw)
                                    if CP.flags & HyundaiFlags.NON_SCC else None)
+    self.escc = escc_enabled(CP)
+    # Only the radar's intact FCA11 frames may refresh stock AEB.
+    self.escc_fca11 = Fca11Admission() if self.escc else None
+    self.escc_missed = escc_missed(CP)
+    self.escc_late = False
+    self.stock_fca_braking = False
     self.kona_lateral_armed = False
     preserve_status = preserves_stock_lfa(CP)
     sportage = CP.carFingerprint == CAR.KIA_SPORTAGE_5TH_GEN
@@ -356,7 +363,15 @@ class CarState(CarStateBase):
 
     ret.gearShifter = self.parse_gear_shifter(self.shifter_values.get(gear))
 
-    if not is_blended(self.CP) and (not self.CP.openpilotLongitudinalControl or self.CP.flags & HyundaiFlags.CAMERA_SCC):
+    if self.escc:
+      # The radar's own FCA11 still reaches the car; its SCC12 is blocked by the interceptor.
+      fca = cp.vl["FCA11"]
+      warning = fca["CF_VSM_Warn"] != 0
+      braking = fca["CF_VSM_DecCmdAct"] != 0 or fca["FCA_CmdAct"] != 0 or fca["CR_VSM_DecCmd"] > 0
+      self.stock_fca_braking = braking
+      ret.stockFcw = warning and not braking
+      ret.stockAeb = braking
+    elif not is_blended(self.CP) and (not self.CP.openpilotLongitudinalControl or self.CP.flags & HyundaiFlags.CAMERA_SCC):
       if non_scc:
         if not self.CP.flags & HyundaiFlags.NON_SCC_NO_FCA:
           fca_parser = cp if self.CP.flags & HyundaiFlags.NON_SCC_RADAR_FCA else cp_cam
@@ -861,6 +876,9 @@ class CarState(CarStateBase):
       msgs.extend((name, 0) for name in {available_msg, enabled_msg, speed_msg})
       if not CP.flags & HyundaiFlags.NON_SCC_NO_FCA:
         (msgs if CP.flags & HyundaiFlags.NON_SCC_RADAR_FCA else cam_msgs).append(("FCA11", math.nan))
+    if escc_enabled(CP):
+      # The interceptor never blocks the radar's FCA11. Without it, stock AEB is gone.
+      msgs.append(("FCA11", 50))
     pt_signals = None
     if (CP.carFingerprint == CAR.HYUNDAI_SONATA_HYBRID and CP.pcmCruise and not CP.openpilotLongitudinalControl and
         not CP.flags & (HyundaiFlags.CAMERA_SCC | HyundaiFlags.NON_SCC)):

@@ -29,8 +29,9 @@ inline bool hyundai_legacy_aol_param(uint16_t param) {
 inline constexpr AolSafetyProfile HYUNDAI_LEGACY_AOL_PROFILE{23U, hyundai_legacy_aol_param, true};
 
 inline bool hyundai_classic_long_aol_param(uint16_t param) {
+  // Bit 128 is ESCC for ordinary classic LONG only. The four refresh words stay exact.
   return (param == 0x840CU) || (param == 0x840EU) || (param == 0x8C0CU) || (param == 0x8C0EU) ||
-         (((param & 0x0404U) == 0x0404U) && ((param & 0xF3B8U) == 0U) && ((param & 3U) != 3U));
+         (((param & 0x0404U) == 0x0404U) && ((param & 0xF338U) == 0U) && ((param & 3U) != 3U));
 }
 
 inline bool hyundai_classic_aol_param(uint16_t param) {

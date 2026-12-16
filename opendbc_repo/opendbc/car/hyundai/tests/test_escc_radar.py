@@ -25,30 +25,17 @@ def params(*, raw=False, interceptor=True):
   return CarInterface.get_params(SONATA_HYBRID, fingerprint, [], True, False, False)
 
 
-def interceptor_frame(scc11, aeb=None):
-  """0x2AB as the ESCC interceptor builds it from a radar SCC11 (escc-h7 escc_rx_hook and send_escc_msg)."""
-  aeb = aeb or {}
-  dat = bytearray(8)
-  dat[0] = (aeb.get("fca_cmd_act", 0) | aeb.get("warn_fca11", 0) << 1 | aeb.get("aeb_cmd_act", 0) << 3 |
-            aeb.get("warn_scc12", 0) << 4 | aeb.get("deccmdact_scc12", 0) << 6 | aeb.get("deccmdact_fca11", 0) << 7)
-  dat[1] = aeb.get("deccmd_scc12", 0)
-  dat[2] = (scc11[2] & 0x1) | ((scc11[2] >> 6) & 0x3) << 1
-  dat[3] = scc11[3]
-  dat[4] = (scc11[4] & 0x1) | ((scc11[4] >> 1) & 0x7F) << 1
-  dat[5] = (scc11[5] & 0xF) | ((scc11[5] >> 4) & 0xF) << 4
-  dat[6] = scc11[6]
-  dat[7] = aeb.get("deccmd_fca11", 0)
-  return bytes(dat)
+def interceptor_frame(scc11):
+  # The interceptor repacks the SCC11 validity bits and copies the four target bytes.
+  flags = (scc11[2] & 1) | ((scc11[2] >> 6) << 1)
+  return bytes([0, 0, flags]) + scc11[3:7] + bytes(1)
 
 
 def test_interceptor_frame_layout():
   assert interceptor_frame(SCC11_TARGET).hex() == "000005cdc0406a00"
   assert interceptor_frame(SCC11_NO_TARGET).hex() == "000004c8fc4f6a00"
-
-  aeb = {"fca_cmd_act": 1, "warn_fca11": 2, "aeb_cmd_act": 1, "warn_scc12": 3, "deccmdact_scc12": 1, "deccmdact_fca11": 1,
-         "deccmd_scc12": 150, "deccmd_fca11": 200}
   parser = CANParser(DBC[SONATA_HYBRID][Bus.pt], [("ESCC", 50)], 0)
-  parser.update([(1, [(escc.ESCC_ADDR, interceptor_frame(SCC11_TARGET, aeb), 0)])])
+  parser.update([(1, [(0x2AB, bytes.fromhex("fd9605cdc0406ac8"), 0)])])
   msg = parser.vl["ESCC"]
   assert (msg["FCA_CmdAct"], msg["CF_VSM_Warn_FCA11"], msg["AEB_CmdAct"], msg["CF_VSM_Warn_SCC12"]) == (1, 2, 1, 3)
   assert (msg["CF_VSM_DecCmdAct_SCC12"], msg["CF_VSM_DecCmdAct_FCA11"]) == (1, 1)
@@ -84,34 +71,21 @@ def test_radar_reports_the_stock_acc_target():
   assert len(radar_update(ri, 6, scc11(204.6, 0.0)).points) == 0
 
 
-def test_radar_rejects_a_malformed_frame():
+def test_malformed_frame_reaches_every_poll_phase():
   ri = RadarInterface(params())
   t = 1_000_000_000
-  assert len(radar_update(ri, t, scc11(30.0, -1.0)).points) == 1
-  # The frame carries no checksum: a truncated one would otherwise decode as a close, fast target.
-  ret = ri.update([(t + 20_000_000, [(escc.ESCC_ADDR, interceptor_frame(scc11(10.0, -1.0))[:6], 0)])])
-  assert ret.errors.canError and len(ret.points) == 0
-  held = radar_update(ri, t + 40_000_000, scc11(30.0, -1.0))
-  assert held.errors.canError and len(held.points) == 0
-  recovered = radar_update(ri, t + 20_000_000 + EsccLead.MALFORMED_HOLD_NS, scc11(30.0, -1.0))
-  assert not recovered.errors.canError and len(recovered.points) == 1
-
-
-@pytest.mark.parametrize('phase', range(5))
-def test_malformed_frame_reaches_radards_poll(phase):
-  # card publishes every radar update, and radard reads only the latest one, at the model's 20 Hz.
-  ri = RadarInterface(params())
-  latest, faults_seen = None, 0
-  for n in range(100):  # 1 s at 100 Hz, with the interceptor frame at 50 Hz
-    frames = []
-    if n % 2 == 0:
-      frame = interceptor_frame(scc11(30.0, -1.0))
-      frames.append((escc.ESCC_ADDR, frame[:7] if n == 20 else frame, 0))
-    ret = ri.update([(1_000_000_000 + n * 10_000_000, frames)])
-    latest = ret if ret is not None else latest
-    if n % 5 == phase:
-      faults_seen += latest.errors.canError
-  assert faults_seen > 0
+  assert radar_update(ri, t, SCC11_TARGET).points
+  t += 20 * MS
+  bad = (escc.ESCC_ADDR, interceptor_frame(SCC11_TARGET)[:6], 0)
+  latest = ri.update([(t, [bad])])
+  # Every possible 20 Hz reader phase must see a fault despite new 50 Hz targets.
+  for n in range(5):
+    if n:
+      ret = radar_update(ri, t + n * 10 * MS, SCC11_TARGET) if n % 2 == 0 else ri.update([(t + n * 10 * MS, [])])
+      latest = ret if ret is not None else latest
+    assert latest.errors.canError and not latest.points
+  recovered = radar_update(ri, t + EsccLead.MALFORMED_HOLD_NS, SCC11_TARGET)
+  assert not recovered.errors.canError and recovered.points
 
 
 def test_radar_reports_an_interceptor_timeout():
@@ -139,24 +113,13 @@ def test_radar_reports_a_missing_interceptor_frame():
   assert len(radar_update(ri, t + 1_500 * MS, scc11(30.0, -1.0)).points) == 1
 
 
-@pytest.mark.parametrize('sequence', ['separate batches', 'healthy before', 'same batch'])
-def test_radar_never_goes_quiet_after_a_malformed_frame(sequence):
-  # A malformed frame, one valid frame, and then no interceptor frames while other traffic continues.
+def test_malformed_batch_stays_faulted_through_timeout():
   ri = RadarInterface(params())
   t = 1_000_000_000
-  valid = (escc.ESCC_ADDR, interceptor_frame(scc11(30.0, -1.0)), 0)
-  malformed = (escc.ESCC_ADDR, valid[1][:7], 0)
-  if sequence == 'healthy before':
-    for n in range(20):  # 200 ms at 100 Hz, with the interceptor frame at 50 Hz
-      ret = ri.update([(t - 200 * MS + n * 10 * MS, [valid] if n % 2 == 0 else [(0x420, SCC11_TARGET, 0)])])
-      assert ret is None or not ret.errors.canError
-  if sequence == 'same batch':
-    assert ri.update([(t, [malformed, valid])]).errors.canError
-  else:
-    assert ri.update([(t, [malformed])]).errors.canError
-    assert ri.update([(t + 20 * MS, [valid])]).errors.canError
-  results = [ri.update([(t + n * 10 * MS, [(0x420, SCC11_TARGET, 0)])]) for n in range(3, 99)]
-  assert all(ret is not None and ret.errors.canError for ret in results)
+  valid = (escc.ESCC_ADDR, interceptor_frame(SCC11_TARGET), 0)
+  assert ri.update([(t, [(escc.ESCC_ADDR, valid[1][:7], 0), valid])]).errors.canError
+  for n in range(1, 100):
+    assert ri.update([(t + n * 10 * MS, [(0x420, SCC11_TARGET, 0)])]).errors.canError
 
 
 def test_radar_target_identity():

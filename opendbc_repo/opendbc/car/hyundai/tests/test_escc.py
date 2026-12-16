@@ -54,6 +54,7 @@ def normal_frames(ci, skip=(escc.FCA11_ADDR,)):
 
 
 def test_sonata_hybrid_profile():
+  assert not escc.enabled(SimpleNamespace(carFingerprint="TOYOTA_RAV4"))
   assert escc.ESCC_CARS == {SONATA_HYBRID} <= CARS
   cp = params()
   assert cp.safetyConfigs[0].safetyParam == HyundaiSafetyFlags.LONG | HyundaiSafetyFlags.HYBRID_GAS | HyundaiSafetyFlags.ESCC
@@ -121,8 +122,9 @@ def test_unsupported_configurations_keep_the_existing_profile(identity, kwargs):
     assert not config.safetyParam & HyundaiSafetyFlags.ESCC
 
 
-def test_flag_on_ineligible_car_is_not_trusted():
-  cp = params(escc_dlc=None, fca=())  # ordinary LONG without FCA11
+@pytest.mark.parametrize("identity, fca", [(SONATA_HYBRID, ()), (CAR.HYUNDAI_SONATA, ((0, 8),))])
+def test_flag_on_ineligible_car_is_not_trusted(identity, fca):
+  cp = params(identity, escc_dlc=None, fca=fca)
   assert cp.openpilotLongitudinalControl
   cp.safetyConfigs[0].safetyParam |= HyundaiSafetyFlags.ESCC.value
   assert not escc.enabled(cp)

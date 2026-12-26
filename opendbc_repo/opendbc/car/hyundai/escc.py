@@ -39,7 +39,9 @@ def prepare(cp, fingerprints):
   # A working interceptor owns the factory SCC stream. A live competing sender must stay stock.
   if bus.get(ADDRESS) == 8 and not any(addr in bus for addr in (0x420, 0x421, 0x389, 0x50A)):
     cp.safetyConfigs[0].safetyParam |= MARKER
-    cp.radarUnavailable = False
+    # A partial Mando bank cannot supply raw tracks. A single ACC target has no adjacent-lane coverage.
+    cp.radarUnavailable = cp.carFingerprint == CAR.HYUNDAI_SONATA_HYBRID and not all(
+      fingerprints.get(1, {}).get(addr) == 8 for addr in range(0x500, 0x520))
   elif isinstance(fingerprints, dict) and any(ADDRESS in messages for messages in fingerprints.values()):
     from opendbc.car.hyundai.ecu_startup import stock_copy
     stock = stock_copy(cp)

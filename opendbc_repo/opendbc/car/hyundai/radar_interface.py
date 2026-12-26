@@ -26,6 +26,11 @@ MRR35_RADAR_MSG_COUNT = 32
 MRR35_RADAR_CYCLE_NS = 50_000_000  # 20 Hz
 I30_RADAR_IDLE_UPDATES = 10  # 100 ms without a complete radar cycle
 
+# Hold a malformed relay fault across several 20 Hz radard polls, even if the next 50 Hz frame is valid.
+ESCC_MALFORMED_HOLD_NS = 500_000_000
+ESCC_TARGET_JUMP = 3.0  # m
+ESCC_TARGET_VREL_JUMP = 2.0  # m/s
+
 # 2022+ Kia Stinger: 10 object slots x 3 frames (0x238..0x255, 8 bytes, 50 Hz) on bus 1. No radar DBC; decoded by hand.
 STINGER_2022_RADAR_BUS = 1
 STINGER_2022_RADAR_START_ADDR = 0x238
@@ -248,11 +253,13 @@ def radar_message_range(CP, camera_family: int = 0) -> tuple[int, int]:
 class RadarInterface(RadarInterfaceBase):
   def __init__(self, CP, *, camera_family: int = 0):
     super().__init__(CP)
-    self.use_escc = escc.selected(CP)
+    # Preserve the Sonata Hybrid's Mando tracks when available. The relay only supplies the ACC target.
+    self.use_escc = escc.selected(CP) and (CP.carFingerprint != CAR.HYUNDAI_SONATA_HYBRID or CP.radarUnavailable)
     if self.use_escc:
       self.rcp = CANParser(DBC[CP.carFingerprint][Bus.pt], [("ESCC", 50)], 0)
       self.rcp.message_states[escc.ADDRESS].require_exact_size = True
       self.rcp.message_states[escc.ADDRESS].timeout_threshold = escc.MAX_AGE_NS
+      self.escc_malformed_until_ns = 0
       self.trigger_msg = escc.ADDRESS
       self.radar_off_can = False
       return
@@ -281,6 +288,8 @@ class RadarInterface(RadarInterfaceBase):
 
   def update(self, can_strings):
     if self.use_escc:
+      if self.CP.carFingerprint == CAR.HYUNDAI_SONATA_HYBRID:
+        return self._update_sonata_escc(can_strings)
       return escc.update_lead(self, can_strings)
     rr = self._update_radar(can_strings)
     if not self.i30_radar or self.radar_off_can:
@@ -294,6 +303,38 @@ class RadarInterface(RadarInterfaceBase):
       self.pts.clear()
       return structs.RadarData()
     return rr
+
+  def _update_sonata_escc(self, packets):
+    if packets and not isinstance(packets[0], list | tuple):
+      packets = [packets]
+    source = self.rcp.message_states[escc.ADDRESS]
+    # The exact-size parser drops malformed frames silently. Fault even if the batch also has a valid frame.
+    if any(addr == escc.ADDRESS and bus == self.rcp.bus and len(data) != source.size for _, frames in packets for addr, data, bus in frames):
+      self.escc_malformed_until_ns = packets[-1][0] + ESCC_MALFORMED_HOLD_NS
+
+    updated = self.rcp.update(packets)
+    msg = escc.sample(self.rcp)
+    ret = structs.RadarData()
+    if msg is None or self.rcp._last_update_nanos < self.escc_malformed_until_ns:
+      self.pts.clear()
+      ret.errors.canError = True
+    elif escc.ADDRESS not in updated:
+      return None
+    elif not msg["ObjValid"] or not msg["ACC_ObjStatus"] or not 0 < msg["ACC_ObjDist"] < 204.5:
+      # The radar can still report status 2 at the 204.6 m no-target distance.
+      self.pts.clear()
+    else:
+      distance, speed = msg["ACC_ObjDist"], msg["ACC_ObjRelSpd"]
+      point = self.pts.get(0)
+      if point is None or abs(distance - point.dRel) > ESCC_TARGET_JUMP or abs(speed - point.vRel) > ESCC_TARGET_VREL_JUMP:
+        point = structs.RadarData.RadarPoint(trackId=self.track_id)
+        self.track_id += 1
+        self.pts[0] = point
+      point.dRel = distance
+      point.vRel = speed
+      point.yRel = 0.0  # Only the in-path target is available. The lateral sign is unverified.
+      ret.points = [point]
+    return ret
 
   def _update_radar(self, can_strings):
     if self.radar_off_can or (self.rcp is None):

@@ -1,6 +1,6 @@
 import { showAlphaWhy, closeAlphaWhy } from "./alpha-why.js"
 import { GxState } from "./state.js"
-import { PollTimer, connectionError } from "./polling.js"
+import { abortable, PollTimer, connectionError } from "./polling.js"
 import { GxNotice } from "./notice.js"
 import { reactive } from "../vendor/vue/vue.esm-browser.js"
 import { GalaxySelect } from "./galaxy-select.js"
@@ -15,7 +15,7 @@ export function validFavorites(data) {
     typeof data.valid === "boolean" && Array.isArray(data.slots) && data.slots.length === 3 &&
     data.slots.every((slot) => slot && typeof slot.enabled === "boolean" && typeof slot.show_onroad === "boolean" &&
       (slot.key === null || typeof slot.key === "string") && typeof slot.label === "string" && slot.label.length <= 32) &&
-    Array.isArray(data.options) && data.options.length <= 128 && data.options.every((option) => option &&
+    Array.isArray(data.options) && data.options.length <= 228 && data.options.every((option) => option &&
       typeof option.key === "string" && typeof option.label === "string" && ["toggle", "enum", "action"].includes(option.kind)) &&
     new Set(data.options.map((option) => option.key)).size === data.options.length &&
     Array.isArray(data.states) && data.states.length === 3 && data.states.every((state, index) => state &&
@@ -79,13 +79,13 @@ export class FavoritesFeed {
       if (!this.active || generation !== this.generation) return
       request.abort(); this.generation++; this.request = this.timer = null
       this.saving = false
-      fail(saving ? "Saving timed out. Reload to check which Quick Select were saved." : "Reading Quick Select timed out. Reload to try again.")
+      fail(saving ? "Saving timed out. Checking saved Quick Select automatically…" : "Reading Quick Select timed out. Reconnecting automatically…")
     }, 5000)
     try {
-      const response = await this.fetcher("./api/favorites/slots", { credentials: "same-origin", cache: "no-store", signal: request.signal,
-        ...(saving ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {}) })
+      const response = await abortable(request.signal, () => this.fetcher("./api/favorites/slots", { credentials: "same-origin", cache: "no-store", signal: request.signal,
+        ...(saving ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {}) }))
       if (!this.active || generation !== this.generation) return
-      const data = await response.json().catch(() => null)
+      const data = await abortable(request.signal, () => response.json().catch(() => null))
       if (!this.active || generation !== this.generation) return
       if (response.status === 401 || ["access_unavailable", "setup_required"].includes(data?.code)) { this.stop(); this.unauthorized(); return }
       if (response.status === 409) throw new Error("Quick Select changed on another screen. Reload before editing again.")
@@ -142,7 +142,7 @@ export const FavoritesPage = {
   },
   template: `
     <section class="gx-settings gx-favorites" aria-label="Quick Select" :inert="busy" :aria-busy="busy || undefined">
-      <div class="gx-settings__header gx-page-header"><div><h2>Quick Select</h2><p>Choose your three driving-screen shortcuts.</p></div>
+      <div class="gx-settings__header gx-page-header"><div><h1>Quick Select</h1><p>Choose your three driving-screen shortcuts.</p></div>
         </div>
       <div class="gx-favorites__intro">
         <p class="gx-note">Small UI: tap the invisible left, middle or right third. Big UI: tap or swipe the lower-left corner to open Quick Select.</p>

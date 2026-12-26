@@ -166,4 +166,4 @@ The wire definitions come from [sunnypilot/opendbc](https://github.com/sunnypilo
 
 ## Hyundai Enhanced SCC (ESCC) protocol
 
-The `ESCC` (0x2AB) frame layout in `opendbc_repo/opendbc/dbc/generator/hyundai/_hyundai_escc.dbc` comes from [sunnypilot/opendbc](https://github.com/sunnypilot/opendbc/commit/b45036325aac2b274da57ca2bab2b995a0280e70) (Hyundai: Enhanced Smart Cruise Control, #28), contributed by DevTekVE. The upstream MIT and custom license notices reproduced above apply. Both notices and the acknowledgment are retained.
+The `ESCC` (0x2AB) frame layout in `opendbc_repo/opendbc/dbc/generator/hyundai/hyundai_can.dbc` comes from [sunnypilot/opendbc](https://github.com/sunnypilot/opendbc/commit/b45036325aac2b274da57ca2bab2b995a0280e70) (Hyundai: Enhanced Smart Cruise Control, #28), contributed by DevTekVE. The upstream MIT and custom license notices reproduced above apply. Both notices and the acknowledgment are retained.

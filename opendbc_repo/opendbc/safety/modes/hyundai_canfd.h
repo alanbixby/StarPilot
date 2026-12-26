@@ -124,6 +124,15 @@ static bool hyundai_interceptor_emergency(void) {
 #define HYUNDAI_IONIQ5_PE_LONG_PARAM 0x5495U
 static bool hyundai_canfd_ccnc_ev_long = false;
 static bool hyundai_canfd_wind_long = false;
+static struct {
+  bool enabled;
+  bool seen;
+  bool neutral;
+  bool pending;
+  uint8_t counter;
+  uint32_t timestamp;
+  uint32_t press;
+} carnival_main;
 static bool hyundai_canfd_pe_long = false;
 static uint8_t hyundai_ev9_inactive_accel_count = 0U;
 static bool hyundai_angle_aol_enabled = false;
@@ -243,7 +252,7 @@ static bool hyundai_canfd_fwd_hook(int bus, int addr) {
       if ((bus == 2) && ((addr == 0x110) || (addr == 0x362))) {
         blocked = hyundai_ev9_long_aol ? (((hyundai_ev9_long_aol_permission_mask() & 1U) != 0U) && hyundai_ordinary_angle_owner_current()) :
                   (controls_allowed && aol_rx_healthy() && vehicle_moving && hyundai_ordinary_angle_drive &&
-                   !hyundai_ordinary_angle_eps_fault && !brake_pressed && !gas_pressed);
+                   !hyundai_ordinary_angle_eps_fault && !brake_pressed && (!gas_pressed || hyundai_canfd_wind_long));
       }
       // Original EV9 LONG replaces ADAS radar-track forwarding onto ECAN.
       blocked |= !hyundai_canfd_wind_long && (bus == 0) && (addr >= 0x3A5) && (addr <= 0x3C4);
@@ -398,8 +407,16 @@ static uint8_t aol_ioniq6_request_mask(void) {
     (safety_get_ts_elapsed(now, aol_ioniq6_gesture_ts) > AOL_HOST_REQUEST_TIMEOUT_US);
   const bool request_expired = aol_ioniq6_request_seen &&
     (safety_get_ts_elapsed(now, aol_host_request_ts) > AOL_HOST_REQUEST_TIMEOUT_US);
+  // An EV9 SET/RES press can straddle expiry of an unclaimed MAIN gesture.
+  // Expire the gesture alone. The independent release still needs a fresh
+  // counter sequence, controls, heartbeat and both host axes before its deadline.
+  const bool ev9_enable_in_progress = hyundai_ev9_long_aol && !hyundai_canfd_pe_long && !hyundai_canfd_wind_long &&
+    (aol_ioniq6_enable_pending || aol_ioniq6_enable_release);
+  if (ev9_enable_in_progress && pre_session_expired) {
+    aol_ioniq6_lateral_latch = false;
+  }
   if (relay_malfunction || safety_rx_checks_invalid ||
-      (aol_ioniq6_session_started && !heartbeat_engaged) || pre_session_expired || request_expired) {
+      (aol_ioniq6_session_started && !heartbeat_engaged) || (pre_session_expired && !ev9_enable_in_progress) || request_expired) {
     aol_ioniq6_lateral_latch = false;
     aol_ioniq6_enable_reset();
     aol_optional_release_policy = false;
@@ -612,6 +629,7 @@ static void hyundai_canfd_ioniq6_optional_rx_hook(const CANPacket_t *msg) {
 
 #if defined(ALLOW_DEBUG) && !defined(STM32F4)
 static bool hyundai_kona_ccnc_feedback = false;
+static bool hyundai_sportage_standby_feedback = false;
 typedef struct {
   bool seen;
   uint8_t counter;
@@ -654,7 +672,10 @@ static void hyundai_kona_forward_output(const CANPacket_t *msg, CANPacket_t *out
     *replaced = true;
   }
 
-  if (hyundai_kona_ccnc_feedback && (msg->addr == 0xEAU) && (msg->bus == 0U) &&
+  const bool sportage_standby = hyundai_sportage_standby_feedback && (msg->addr == 0xEAU) &&
+                               (msg->bus == 0U) && (GET_LEN(msg) == 24U) && (msg->data[6] == 0U) &&
+                               ((msg->data[5] >> 6U) <= 1U) && !lateral_controls_allowed() && aol_rx_healthy();
+  if ((hyundai_kona_ccnc_feedback || sportage_standby) && (msg->addr == 0xEAU) && (msg->bus == 0U) &&
       msg->fd && !msg->extended && (GET_LEN(msg) == 24U) &&
       ((msg->data[3] & 7U) == 0U) && ((msg->data[6] & 0xFCU) == 0U) &&
       ((msg->data[6] & 3U) <= 1U) && (hyundai_canfd_get_checksum(msg) == hyundai_common_canfd_compute_checksum(msg))) {
@@ -883,9 +904,41 @@ static void hyundai_canfd_rx_hook(const CANPacket_t *msg) {
     const bool lkas_button = hyundai_canfd_alt_buttons ? GET_BIT(msg, 39U) : GET_BIT(msg, 23U);
     const bool previous_controls_allowed = controls_allowed;
     const int previous_cruise_button = hyundai_stock_torque_aol ? aol_stock_enable_previous : cruise_button_prev;
-    const int main_policy = hyundai_canfd_ccnc_ev_long ? (hyundai_canfd_pe_long ? HYUNDAI_MAIN_WITHDRAW : HYUNDAI_MAIN_TRACK) : HYUNDAI_MAIN_NONE;
+    const int main_policy = hyundai_canfd_wind_long ? HYUNDAI_MAIN_ENGAGE : (hyundai_canfd_ccnc_ev_long ? (hyundai_canfd_pe_long ? HYUNDAI_MAIN_WITHDRAW : HYUNDAI_MAIN_TRACK) : HYUNDAI_MAIN_NONE);
     const bool normal_main_button = hyundai_canfd_ccnc_ev_long && GET_BIT(msg, 21U);
     hyundai_common_cruise_buttons_check(cruise_button, main_button, normal_main_button, main_policy);
+    // Factory-style MAIN is opt-in. A held, stale or mixed gesture cannot request longitudinal control.
+    if (carnival_main.enabled) {
+      const uint32_t now = microsecond_timer_get();
+      const uint32_t dt = safety_get_ts_elapsed(now, carnival_main.timestamp);
+      const bool fresh = carnival_main.seen && (dt > 0U) && (dt <= 100000U) &&
+                         hyundai_canfd_button_counter_follows(carnival_main.counter, msg->data[2], 0xFFU);
+      const bool clean = (GET_LEN(msg) == 16U) && !lkas_button && !GET_BIT(msg, 41U) &&
+                         (cruise_button == HYUNDAI_BTN_NONE) && !brake_pressed && vehicle_moving &&
+                         (hyundai_canfd_get_checksum(msg) == (hyundai_common_canfd_compute_checksum(msg) ^ 0x041DU)) &&
+                         !relay_malfunction && !safety_rx_checks_invalid && aol_rx_healthy();
+      if (!fresh || !clean) {
+        carnival_main.pending = false;
+      } else if (main_button && carnival_main.neutral) {
+        carnival_main.pending = !previous_controls_allowed;
+        carnival_main.press = now;
+      } else if (!main_button && carnival_main.pending) {
+        const uint32_t held = safety_get_ts_elapsed(now, carnival_main.press);
+        if ((held >= 30000U) && (held <= 500000U) && !controls_allowed) {
+          enter_controls();
+        }
+        carnival_main.pending = false;
+      } else {
+        // Wait for release.
+      }
+      if (main_button) {
+        controls_allowed = false;
+      }
+      carnival_main.neutral = clean && !main_button;
+      carnival_main.seen = true;
+      carnival_main.counter = msg->data[2];
+      carnival_main.timestamp = now;
+    }
     if ((hyundai_stock_torque_aol || hyundai_canfd_ioniq6_long || hyundai_ev9_long_aol ||
          (aol_optional_release_capable && !aol_optional_release_policy)) && aol_ioniq6_long) {
       static uint8_t aol_ioniq6_enable_counter = 0U;
@@ -1031,6 +1084,10 @@ static void hyundai_canfd_rx_hook(const CANPacket_t *msg) {
   // brake press
   if (msg_matches(msg, 0x175U, pt_bus)) {
     brake_pressed = GET_BIT(msg, 81U);
+    if (carnival_main.enabled && brake_pressed) {
+      carnival_main.pending = false;
+      carnival_main.neutral = false;
+    }
   }
 
   // vehicle moving
@@ -1378,7 +1435,7 @@ static bool hyundai_canfd_tx_hook_valid(const CANPacket_t *msg) {
             tx &= (hyundai_ev9_long_aol_permission_mask() & 1U) != 0U;
           } else {
             tx &= (controls_allowed && vehicle_moving && hyundai_ordinary_angle_drive &&
-                 !hyundai_ordinary_angle_eps_fault && !brake_pressed && !gas_pressed);
+                 !hyundai_ordinary_angle_eps_fault && !brake_pressed && (!gas_pressed || hyundai_canfd_wind_long));
           }
         }
       }
@@ -1496,7 +1553,7 @@ static bool hyundai_canfd_tx_hook_valid(const CANPacket_t *msg) {
     if (msg->addr == 0x362U) {
       tx &= hyundai_ev9_long_aol ? (((hyundai_ev9_long_aol_permission_mask() & 1U) != 0U) && hyundai_ordinary_angle_owner_current()) :
             (controls_allowed && aol_rx_healthy() && vehicle_moving && hyundai_ordinary_angle_drive &&
-             !hyundai_ordinary_angle_eps_fault && !brake_pressed && !gas_pressed);
+             !hyundai_ordinary_angle_eps_fault && !brake_pressed && (!gas_pressed || hyundai_canfd_wind_long));
     }
     if ((msg->addr != 0x730U) && (msg->addr != 0x1CFU)) {
       const unsigned int len = GET_LEN(msg);
@@ -2006,7 +2063,8 @@ static safety_config hyundai_canfd_init_validated(uint16_t supplied_param) {
   const bool pe_long_requested = false;
 #endif
 #ifdef ALLOW_DEBUG
-  const bool wind_long_requested = (param == HYUNDAI_EV6_HDA2_VOACC_PARAM) && (alternative_experience == 0);
+  const bool wind_long_requested = (param == HYUNDAI_EV6_HDA2_VOACC_PARAM) &&
+                                    (((unsigned int)alternative_experience == 0U) || ((unsigned int)alternative_experience == 32U));
   const bool ccnc_long_requested = ev9_long_requested || pe_long_requested || wind_long_requested;
 #else
   const bool wind_long_requested = false;
@@ -2151,12 +2209,11 @@ static safety_config hyundai_canfd_init_validated(uint16_t supplied_param) {
     {0x7D0, 0, 8, .check_relay = false},  // tester present for radar ECU disable
   };
 
-  // ADRV_0x160 is checked for relay malfunction
+  // Camera SCC retains the factory ADRV_0x160 collision-assist message.
 #define HYUNDAI_CANFD_LFA_STEERING_CAMERA_SCC_TX_MSGS(longitudinal) \
     HYUNDAI_CANFD_CRUISE_BUTTON_TX_MSGS(2) \
     HYUNDAI_CANFD_LFA_STEERING_COMMON_TX_MSGS(0) \
-    HYUNDAI_CANFD_SCC_CONTROL_COMMON_TX_MSGS(0, (longitudinal)) \
-    {0x160, 0, 16, .check_relay = (longitudinal)}, /* ADRV_0x160 */ \
+    HYUNDAI_CANFD_SCC_CONTROL_COMMON_TX_MSGS(0, (longitudinal))
 
 // Ordinary CCNC without an ADAS steering ECU substitutes its two stock camera
 // display frames for the older 0x160 warning frame. No camera/MDPS support
@@ -2596,6 +2653,7 @@ static safety_config hyundai_canfd_init_validated(uint16_t supplied_param) {
 
       static const CanMsg hyundai_canfd_lfa_steering_camera_scc_tx_msgs[] = {
         HYUNDAI_CANFD_LFA_STEERING_CAMERA_SCC_TX_MSGS(false)
+        {0x160, 0, 16, .check_relay = false},
       };
       static CanMsg hyundai_canfd_ccnc_camera_scc_tx_msgs[] = {
         HYUNDAI_CANFD_CCNC_CAMERA_SCC_TX_MSGS(false)
@@ -2904,7 +2962,7 @@ static safety_config hyundai_canfd_init_validated(uint16_t supplied_param) {
     // Keep the LONG RX/TX catalogs. Stock-SCC RX and lateral-only policy cannot own this ECU.
     hyundai_ev9_long_aol = true;
     hyundai_angle_aol_enabled = true;
-    hyundai_angle_aol_fault_mask = pe_long_requested ? 7U : 2U;
+    hyundai_angle_aol_fault_mask = (pe_long_requested || wind_long_requested) ? 7U : 2U;
     aol_ioniq6_long = true;
     static const AolSafetyPolicy ev9_combined_policy = {
       .reset = aol_ioniq6_reset,
@@ -2920,6 +2978,19 @@ static safety_config hyundai_canfd_init_validated(uint16_t supplied_param) {
 
 static safety_config hyundai_canfd_init(uint16_t supplied_param) {
   uint16_t raw_param = supplied_param;
+  carnival_main.enabled = false;
+  carnival_main.seen = false;
+  carnival_main.neutral = false;
+  carnival_main.pending = false;
+#if defined(ALLOW_DEBUG) && !defined(PANDA_BODY)
+  if ((supplied_param == 0x2CB6U) && ((unsigned int)alternative_experience == 32U)) {
+    carnival_main.enabled = true;
+    raw_param = 0x28B6U;
+  }
+#endif
+#if defined(ALLOW_DEBUG) && !defined(STM32F4)
+  hyundai_sportage_standby_feedback = false;
+#endif
   hyundai_interceptor_enabled = false;
   hyundai_interceptor_angle = false;
   hyundai_interceptor_stock_angle_seen = false;
@@ -3063,7 +3134,8 @@ static safety_config hyundai_canfd_init(uint16_t supplied_param) {
     hyundai_kona_camera.seen = false;
     hyundai_kona_host.seen = false;
     const bool kona_profile_valid = (raw_param != 0x1C0CU) || hyundai_kona_ccnc_feedback;
-    const uint16_t param = hyundai_kona_ccnc_feedback ? 0x0C0CU : raw_param;
+    hyundai_sportage_standby_feedback = (raw_param == 0x182EU) && (alternative_experience == 32);
+    const uint16_t param = hyundai_kona_ccnc_feedback ? 0x0C0CU : (hyundai_sportage_standby_feedback ? 0x082EU : raw_param);
     const bool valid = !GET_FLAG(param, 32768U) || (param == 0x8015U) || (param == 0x8095U) ||
                        (param == 0x8815U) || (param == 0x8895U) ||
                        hyundai_canfd_gv60_long_param(param);
@@ -3072,7 +3144,12 @@ static safety_config hyundai_canfd_init(uint16_t supplied_param) {
     const uint16_t param = raw_param;
     const bool valid = !GET_FLAG(param, 32768U);
 #endif
-    safety_config ret = {.disable_forwarding = !kona_profile_valid};
+#if defined(ALLOW_DEBUG) && !defined(STM32F4) && !defined(PANDA_BODY)
+    const bool sportage_profile_valid = (raw_param != 0x182EU) || hyundai_sportage_standby_feedback;
+#else
+    const bool sportage_profile_valid = raw_param != 0x182EU;
+#endif
+    safety_config ret = {.disable_forwarding = !kona_profile_valid || !sportage_profile_valid};
     const bool marker_valid = GET_FLAG(param, 16384U) || !GET_FLAG(param, 2048U) ||
                               hyundai_canfd_stock_torque_aol_param(param) ||
 #ifdef ALLOW_DEBUG
@@ -3081,10 +3158,10 @@ static safety_config hyundai_canfd_init(uint16_t supplied_param) {
                               (param == 0x8815U) || (param == 0x8895U);
     const bool wind_profile_valid = (param != HYUNDAI_EV6_HDA2_VOACC_PARAM)
 #ifdef ALLOW_DEBUG
-                                    || (alternative_experience == 0)
+                                    || ((unsigned int)alternative_experience == 0U) || ((unsigned int)alternative_experience == 32U)
 #endif
                                     ;
-    if (kona_profile_valid && valid && marker_valid && wind_profile_valid) {
+    if (kona_profile_valid && sportage_profile_valid && valid && marker_valid && wind_profile_valid) {
       ret = hyundai_canfd_init_validated(param);
       const bool daw_profile = (param == 0x0011U) || (param == 0x0091U) || (param == 0x0811U) || (param == 0x0891U) ||
                                (param == 0x8015U) || (param == 0x8095U) || (param == 0x8815U) || (param == 0x8895U);

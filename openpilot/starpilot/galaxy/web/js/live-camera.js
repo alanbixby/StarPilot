@@ -1,6 +1,7 @@
 import { requestJson } from "./startup.js"
 import { WikiHelp } from "./wiki-help.js"
 import { GxNotice } from "./notice.js"
+import { GxConfirmDialog } from "./dialog.js"
 import { BluetoothNotice, bluetoothConnection } from "./bluetooth-notice.js"
 
 const PRIVATE = [/^10\./, /^192\.168\./, /^172\.(1[6-9]|2\d|3[01])\./, /^169\.254\./, /^f[cd][0-9a-f]{2}:/i, /^fe80:/i]
@@ -165,9 +166,9 @@ export const CAMERAS = [{ id: "driver", label: "Cabin", icon: "bi-person-video" 
 
 export const LiveCameraPage = {
   name: "LiveCameraPage",
-  components: { WikiHelp, GxNotice, BluetoothNotice },
+  components: { WikiHelp, GxNotice, BluetoothNotice, GxConfirmDialog },
   props: { mode: { type: String, required: true }, unauthorized: { type: Function, required: true } },
-  data: () => ({ bluetooth: bluetoothConnection(), cameras: CAMERAS, camera: "driver", info: null, lan: false, checking: true, loadError: "", status: "idle", path: "", error: "", relayError: "",
+  data: () => ({ removeRelayOpen: false, bluetooth: bluetoothConnection(), cameras: CAMERAS, camera: "driver", info: null, lan: false, checking: true, loadError: "", status: "idle", path: "", error: "", relayError: "",
     relayOnly: false, replacing: false, keyId: "", token: "", relayBusy: "", relayMessage: "", relayTone: "success" }),
   computed: {
     usage() { return this.info?.usage || { bytes: 0, cap: 0 } },
@@ -258,7 +259,8 @@ export const LiveCameraPage = {
       this.relayBusy = busy
       this.relayMessage = ""
       try {
-        const result = await post(this.live.fetcher, "./api/cameras/live/relay", body, 20000)
+        // Cloudflare can take ~15 s on some carriers
+        const result = await post(this.live.fetcher, "./api/cameras/live/relay", body, 45000)
         if (result.status === 401) { this.unauthorized(); return }
         this.relayTone = result.ok ? "success" : "warn"
         this.relayMessage = result.ok ? success : result.data.error || "The relay could not be saved."
@@ -269,16 +271,16 @@ export const LiveCameraPage = {
     },
     saveRelay() { this.relay({ keyId: this.keyId.trim(), token: this.token.trim() }, "Saved. Cloudflare accepted the key and it's stored on your comma.", "save") },
     testRelay() { this.relay({ test: true }, "Cloudflare accepted the saved key.", "test") },
-    removeRelay() { this.relay({ remove: true }, "Relay removed.", "remove") },
+    removeRelay() { this.removeRelayOpen = false; this.relay({ remove: true }, "Relay removed.", "remove") },
   },
   template: `
     <div class="gx-view gx-settings gx-live" aria-label="Live Camera">
-      <header class="gx-settings__header gx-page-header"><div><h2>Live Camera</h2></div><WikiHelp /></header>
+      <header class="gx-settings__header gx-page-header"><div><h1>Live Camera</h1></div><WikiHelp /></header>
       <BluetoothNotice v-if="bluetooth" feature="Live camera" />
       <p v-else-if="mode !== 'local'">The live camera is available on the connected device.</p>
       <template v-else>
         <section class="gx-card gx-panel gx-stack">
-          <div class="gx-tabs gx-model-mode gx-live__cameras" role="group" aria-label="Camera">
+          <div class="gx-tabs gx-model-mode gx-live__cameras gx-segmented" role="group" aria-label="Camera">
             <button v-for="option in cameras" :key="option.id" type="button" :aria-pressed="camera === option.id" :disabled="busy" @click="choose(option.id)">
               <i class="bi" :class="option.icon" aria-hidden="true"></i>{{ option.label }}</button>
           </div>
@@ -288,7 +290,7 @@ export const LiveCameraPage = {
               <span v-if="busy || checking" class="gx-spinner" aria-hidden="true"></span><i v-else class="bi bi-camera-video-off" aria-hidden="true"></i>
               <span>{{ placeholder }}</span>
             </div>
-            <span v-if="status === 'live'" class="gx-starport-pill gx-starport-pill--ready gx-live__badge gx-video-path" role="status">{{ statusLabel }}</span>
+            <span v-if="status === 'live'" class="gx-starport-pill gx-starport-pill--ready gx-live__badge gx-video-path gx-pill gx-pill--dot" role="status">{{ statusLabel }}</span>
           </div>
           <GxNotice v-if="error" tone="danger">{{ error }}</GxNotice>
           <GxNotice v-if="relayError" tone="warn">Relay unavailable: {{ relayError }}</GxNotice>
@@ -302,7 +304,7 @@ export const LiveCameraPage = {
             <div class="gx-row__info"><span class="gx-row__label">Always use the relay</span><span class="gx-row__desc">For testing the Cloudflare relay from home.</span></div>
             <label class="gx-switch"><input type="checkbox" role="switch" aria-label="Always use the relay" v-model="relayOnly" :disabled="active || checking" @change="refresh"><span class="gx-switch__track"></span><span class="gx-switch__thumb"></span></label>
           </div>
-          <details class="gx-starport-wiki"><summary>Where the video goes</summary>
+          <details class="gx-starport-wiki gx-disclosure"><summary>Where the video goes</summary>
             <p>Galaxy's remote link only carries the small setup message. The video itself is encrypted end to end between the comma and this browser.</p>
             <p>On the same network, video goes directly between your browser and the comma. Away from that network, video requires your Cloudflare relay.</p>
             <p>The relay runs on your own Cloudflare account, never through the Galaxy tunnel or a StarPilot server. Nobody else, including StarPilot, can watch or reach your cameras through it.</p>
@@ -311,7 +313,7 @@ export const LiveCameraPage = {
 
         <section class="gx-card gx-panel gx-stack">
           <div class="gx-section__header"><i class="bi bi-cloud" aria-hidden="true"></i><span class="gx-section__title">Cloudflare relay</span>
-            <span class="gx-starport-pill gx-live__pill" :class="info?.relay ? 'gx-starport-pill--ready' : ''" role="status">{{ info?.relay ? 'Saved' : 'Needed away from home' }}</span></div>
+            <span class="gx-starport-pill gx-live__pill gx-pill gx-pill--dot" :class="info?.relay ? 'gx-starport-pill--ready' : ''" role="status">{{ info?.relay ? 'Saved' : 'Needed away from home' }}</span></div>
           <p>The comma stops at 99.8% of Cloudflare's free allowance.</p>
           <GxNotice v-if="info?.relayError" tone="warn">{{ info.relayError }}</GxNotice>
           <template v-if="info?.relay && !replacing">
@@ -324,11 +326,11 @@ export const LiveCameraPage = {
             <div class="gx-live__actions">
               <button type="button" class="gx-btn gx-btn--tonal" :disabled="!!relayBusy" @click="testRelay">{{ relayBusy === 'test' ? 'Checking…' : 'Test' }}</button>
               <button type="button" class="gx-btn gx-btn--tonal" :disabled="!!relayBusy" @click="replacing = true; relayMessage = ''">Replace</button>
-              <button type="button" class="gx-btn gx-btn--tonal" :disabled="!!relayBusy" @click="removeRelay">{{ relayBusy === 'remove' ? 'Removing…' : 'Remove' }}</button>
+              <button type="button" class="gx-btn gx-btn--tonal" :disabled="!!relayBusy" @click="removeRelayOpen = true">{{ relayBusy === 'remove' ? 'Removing…' : 'Remove' }}</button>
             </div>
           </template>
           <template v-else>
-            <details class="gx-starport-wiki gx-navigation__guide" :open="!info?.relay"><summary>Set up your Cloudflare relay</summary>
+            <details class="gx-starport-wiki gx-navigation__guide gx-disclosure" :open="!info?.relay"><summary>Set up your Cloudflare relay</summary>
               <ol><li><strong>Create an account.</strong> Sign up free at <a href="https://dash.cloudflare.com/sign-up" target="_blank" rel="noopener noreferrer">Cloudflare ↗</a>, or sign in if you already have one. No website or domain is needed.</li>
                 <li><strong>Open TURN Server.</strong> Go to <a href="https://dash.cloudflare.com/?to=/:account/realtime/turn" target="_blank" rel="noopener noreferrer">Realtime → TURN Server ↗</a>. If Cloudflare asks which account to use, pick yours.</li>
                 <li><strong>Activate Realtime if asked.</strong> The first time, Cloudflare shows <strong>Activate Cloudflare Realtime</strong>. It's a $0 plan: finish it, then press <strong>Continue to Realtime</strong>. Galaxy stops the relay before the free allowance runs out, so you won't be billed. Closing that window after it says <strong>Purchase complete</strong> is fine.</li>
@@ -343,13 +345,13 @@ export const LiveCameraPage = {
                 <input class="gx-field gx-field--full" type="password" autocomplete="off" v-model="token" maxlength="512" required :disabled="!!relayBusy"></label>
               <div class="gx-live__actions">
                 <button class="gx-btn" type="submit" :disabled="!!relayBusy || !keyId.trim() || !token.trim()">{{ relayBusy === 'save' ? 'Checking with Cloudflare…' : 'Check and save' }}</button>
-                <button v-if="info?.relay" type="button" class="gx-btn gx-btn--tonal" :disabled="!!relayBusy" @click="replacing = false; keyId = ''; token = ''">Cancel</button>
+                <button v-if="info?.relay" type="button" class="gx-btn gx-btn--text" :disabled="!!relayBusy" @click="replacing = false; keyId = ''; token = ''">Cancel</button>
               </div>
             </form>
           </template>
           <GxNotice v-if="relayMessage" :tone="relayTone">{{ relayMessage }}
             <a v-if="relayTone !== 'success'" href="https://dash.cloudflare.com/?to=/:account/realtime/turn" target="_blank" rel="noopener noreferrer">Open TURN Server in Cloudflare</a></GxNotice>
-          <details class="gx-starport-wiki"><summary>About the relay and its cost</summary>
+          <details class="gx-starport-wiki gx-disclosure"><summary>About the relay and its cost</summary>
             <p>Galaxy keeps the API token on your comma and never shows it again. Each stream gets its own short-lived relay login.</p>
             <p>Everything you watch away from the comma's network goes through the relay: live video, route footage and replays. Cloudflare's Realtime plan costs $0 and includes 1,000 GB of relayed data each month. Only data past that is billed, at about $0.05 per GB.</p>
             <p>Galaxy counts what this comma sends through the relay, with a little extra for Cloudflare's overhead, and stops relaying at 998 GB until the 1st of next month (UTC). Live video, route footage and replays share this count. Viewing on the comma's network never counts. An hour of live video is roughly 1 GB; replays use a little more, and a minute of full-quality footage is about 37 MB.</p>
@@ -357,5 +359,6 @@ export const LiveCameraPage = {
           </details>
         </section>
       </template>
+      <GxConfirmDialog v-if="removeRelayOpen" labelledby="gx-relay-remove-title" title="Remove the relay?" question="Viewing away from the comma's network stops working until you add an API token again." confirm-label="Remove" @cancel="removeRelayOpen = false" @confirm="removeRelay" />
     </div>`,
 }

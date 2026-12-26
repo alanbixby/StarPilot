@@ -2,10 +2,11 @@ from dataclasses import replace
 
 from openpilot.common.hardware import HARDWARE
 from openpilot.starpilot.favorites import actions as favorite_actions
-from openpilot.starpilot.favorites.actions import SET_SPEED, mapped_actions
+from openpilot.starpilot.favorites.actions import SET_SPEED, mapped_actions, saved_navigation_actions
 from openpilot.starpilot.favorites.layout_actions import layout_actions
 from openpilot.starpilot.favorites.owner import FavoritesOwner
 from openpilot.starpilot.galaxy.settings import ALPHA_LONG_NOTICE, SettingsGateway
+from openpilot.starpilot.navigation.owner import NavigationOwner
 
 
 def _can_assign(option, old, new):
@@ -20,9 +21,11 @@ class FavoritesGateway:
   def __init__(self, params, context=None):
     self.settings = SettingsGateway(params, context)
     self.owner = FavoritesOwner(params, self.actions, lambda: True)
+    self.navigation = NavigationOwner()
 
   def close(self):
     self.settings.close()
+    self.navigation.close()
 
   def actions(self):
     context = self.settings.context.sample()
@@ -41,12 +44,14 @@ class FavoritesGateway:
     if alpha_off:
       speed = {favorite_actions.EXPERIMENTAL, favorite_actions.CYCLE_PERSONALITY, favorite_actions.INCREASE_SPEED,
                favorite_actions.DECREASE_SPEED, favorite_actions.SET_SPEED, favorite_actions.FORCE_COAST,
-               favorite_actions.PULSE_GLIDE, favorite_actions.TRAFFIC}
+               favorite_actions.PULSE_GLIDE, favorite_actions.TRAFFIC, favorite_actions.ACCEPT_LIMIT,
+               favorite_actions.REJECT_LIMIT}
       actions = {key: replace(action, available=False, reason=ALPHA_LONG_NOTICE) if key in locked or key in speed else action
                  for key, action in actions.items()}
     # Galaxy only assigns slots; the device's own profile decides which layout a toggle edits.
     profile = "compact" if HARDWARE.get_device_type() == "mici" else "large"
     actions.update(layout_actions(self.settings.params, profile, lambda: False))
+    actions.update(saved_navigation_actions(self.navigation, lambda: False))
     return actions
 
   def snapshot(self):

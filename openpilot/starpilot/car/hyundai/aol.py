@@ -26,7 +26,7 @@ from opendbc.car.hyundai.canfd_owner import config_index
 from opendbc.car.hyundai.canfd_stock_aol import (
   qualified as qualified_canfd_stock, qualified_long as qualified_canfd_long,
   LONG_AOL_WORDS as CANFD_LONG_AOL_WORDS, STOCK_AOL_MARKER, STOCK_AOL_WORDS,
-  KONA_IDLE_AOL_WORD, kona_idle_handoff_profile,
+  KONA_IDLE_AOL_WORD, kona_idle_handoff_profile, SPORTAGE_STANDBY_AOL_WORD, sportage_standby_profile,
 )
 from opendbc.car.hyundai.non_scc_aol import qualified as qualified_non_scc, aol_word, AOL_MARKER, AOL_EXPERIENCE, AOL_WORDS, SOFTWARE_CRUISE
 from opendbc.car.hyundai.kona_aol import allow_lateral_onset as kona_lateral_onset
@@ -213,6 +213,16 @@ def configure_kona_factory_handoff(cp, pandas):
       (panda.ignitionCan or panda.ignitionLine) and not panda.controlsAllowed):
     cp.safetyConfigs[0].safetyParam = KONA_IDLE_AOL_WORD
 
+
+def configure_sportage_standby(cp, pandas):
+  if not sportage_standby_profile(cp) or cp.safetyConfigs[0].safetyParam != 0x82E or len(pandas) != 1:
+    return
+  panda = pandas[0]
+  if (str(panda.pandaType) == 'cuatro' and not panda.faults and
+      (panda.ignitionCan or panda.ignitionLine) and not panda.controlsAllowed):
+    cp.safetyConfigs[0].safetyParam = SPORTAGE_STANDBY_AOL_WORD
+
+
 def policy_for(CP) -> AolVehiclePolicy:
   policy = _policy_for(CP)
   if (CP.carFingerprint in IONIQ_5_CARS and has_left_paddle(CP) and
@@ -322,9 +332,13 @@ def create_intent(CP, settings):
 
   independent_cruise_buttons = independent_cruise_buttons_supported(CP)
   mixed_hda2_stock = _mixed_hda2_stock(CP)
-  return AolCardIntent(settings, explicit_latch=policy_for(CP).explicit_latch,
-                       independent_cruise_buttons=independent_cruise_buttons,
-                       preserve_unassigned_cancel=mixed_hda2_stock, confirm_main_available=mixed_hda2_stock)
+  intent = AolCardIntent(settings, explicit_latch=policy_for(CP).explicit_latch,
+                         independent_cruise_buttons=independent_cruise_buttons,
+                         preserve_unassigned_cancel=mixed_hda2_stock, confirm_main_available=mixed_hda2_stock)
+  if CP.carFingerprint == HyundaiCAR.KIA_EV6_2025 and qualified_pe_long_aol(CP):
+    # Wind MAIN engages cruise. Only an explicit MAIN binding should also toggle lateral.
+    intent.default_main_toggle = False
+  return intent
 
 
 def ordinary_axis_request_allowed(CP, CS) -> bool:
@@ -553,8 +567,11 @@ def expected_stopped_lateral_denial(CP, CS, native, *, sm, axis_session_id, now_
   import math
   from openpilot.starpilot.aol.transport_pause import _configured_transport_native
 
+  from opendbc.car.hyundai.ioniq5pe_long_profile import wind_long
+  from opendbc.car.hyundai.pe_long_aol import qualified as pe_long_qualified
+
   try:
-    return bool(qualified_angle_aol(CP, marked_only=True) and
+    return bool((qualified_angle_aol(CP, marked_only=True) or wind_long(CP) and pe_long_qualified(CP, marked_only=True)) and
       CS.canValid and not CS.canTimeout and not CS.steerFaultTemporary and not CS.steerFaultPermanent and
       not CS.accFaulted and CS.gearShifter == car.CarState.GearShifter.drive and
       math.isfinite(CS.vEgoRaw) and 0.0 <= CS.vEgoRaw <= 0.3 and
@@ -653,3 +670,15 @@ def retain_stopped_eps_arm(feedback, sm, cp, cs, axis, now_ns, *, latched, arm_n
     return False
   feedback._stopped_eps_arm = (*binding, inventory, now_ns)
   return True
+
+
+def configure_carnival_main(ci, intent, params):
+  from opendbc.car.hyundai.canfd_stock_aol import CARNIVAL_MAIN_SET, carnival_main_available
+  from opendbc.car.hyundai.long_buttons import CarnivalMain
+  from openpilot.starpilot.saved_source import read_saved
+
+  if (intent is not None and intent.settings.enabled and carnival_main_available(ci.CP) and
+      read_saved(params, 'MainCruiseButtonControl', 8) == (b'16', True)):
+    ci.CP.safetyConfigs[0].safetyParam = CARNIVAL_MAIN_SET
+    ci.CS.long_buttons = CarnivalMain()
+    intent.default_main_toggle = False

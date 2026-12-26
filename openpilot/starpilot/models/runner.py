@@ -16,6 +16,7 @@ from openpilot.selfdrive.modeld.constants import ModelConstants, Plan
 from openpilot.selfdrive.modeld.helpers import load_oob
 from openpilot.starpilot.models.parser import Parser
 from openpilot.starpilot.models.catalog import ARTIFACT_ABI, COMPILER_REVISION
+from openpilot.starpilot.models.personality_inputs import PersonalityInput, loaded_personality_inputs
 from openpilot.starpilot.models.receipt import PreparedArtifact, artifact_identity, prepare_artifact
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
 
@@ -26,6 +27,7 @@ if TYPE_CHECKING:
 SUPPORTED_VERSIONS = frozenset(f"v{version}" for version in range(8, 17))
 REQUIRED_OUTPUTS = frozenset(("plan", "lane_lines", "lane_lines_prob", "road_edges", "lead", "lead_prob",
                               "meta", "desire_pred", "pose", "wide_from_device_euler", "road_transform"))
+BEHAVIOR_COND = float(os.getenv("BEHAVIOR_COND", "1.0"))
 
 
 @dataclass(frozen=True)
@@ -80,6 +82,7 @@ def load_verified_model(cam_w: int, cam_h: int, artifact_path: Path, behavior_ve
     if artifact_identity(artifact_path) != identity:
       raise ValueError("selected catalog model changed while loading")
     model.model_id = model_id
+    model.personality_inputs = loaded_personality_inputs(model_id, model.npy, root=root)
     return model, prepared
 
 
@@ -174,6 +177,7 @@ class CatalogModelState:
   lat_delay: float
   frame_drop_ratio: float
   model_id: str
+  personality_inputs: tuple[PersonalityInput, ...] = ()
   vision_input_names = ("img", "big_img")
 
   def __init__(self, cam_w: int, cam_h: int, artifact_path: Path, behavior_version: str, chestnut: bool):
@@ -254,6 +258,8 @@ class CatalogModelState:
     else:
       self.input_queues, self.npy = make_split_input_queues(self.metadata["vision"]["input_shapes"], self.policy_input_shapes,
                                                          self.frame_skip, self.queue_device)
+    if "behavior_cond" in self.npy:
+      self.npy["behavior_cond"][:] = BEHAVIOR_COND
     self.prev_desire = np.zeros(ModelConstants.DESIRE_LEN, dtype=np.float32)
     self._blob_cache: dict[tuple[str, int], Tensor] = {}
     self.last_warp: SharedCameraWarp | None = None
@@ -380,7 +386,7 @@ class CatalogModelState:
       if not all(np.isfinite(output).all() for output in outputs):
         raise ValueError("catalog model output not finite")
       parsed = self._parse(outputs)
-      if not REQUIRED_OUTPUTS <= parsed.keys() or not all(np.isfinite(value).all() for value in parsed.values()):
+      if not REQUIRED_OUTPUTS <= parsed.keys() or not np.isfinite(np.concatenate(tuple(parsed.values()), axis=None)).all():
         raise ValueError("catalog model parsed outputs invalid")
       if os.getenv("SEND_RAW_PRED"):
         parsed["raw_pred"] = np.concatenate(outputs)

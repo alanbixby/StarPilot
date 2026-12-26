@@ -2,7 +2,7 @@ from copy import deepcopy
 from typing import Any
 import time
 
-from opendbc.car.structs import CarParams
+from opendbc.car.structs import CarParams, CarState
 from opendbc.car.hyundai.canfd_stock_aol import GENERIC_HDA2_CARS as CARS, qualified as stock_qualified, qualified_long
 from opendbc.car.hyundai.ecu_continuity import ContinuousECUStartup, StartupKeeper
 from opendbc.car.hyundai.ecu_startup import Outcome, stock_copy
@@ -36,7 +36,7 @@ def niro_requires_factory_cruise(cp, car_fw):
 
 def carnival_long(cp):
   return (cp.carFingerprint in (CAR.KIA_CARNIVAL_2025, CAR.KIA_CARNIVAL_HEV_4TH_GEN) and qualified_long(cp) and
-          cp.safetyConfigs[0].safetyParam in (0x20B4, 0x28B4, 0x20B6, 0x28B6))
+          cp.safetyConfigs[0].safetyParam in (0x20B4, 0x28B4, 0x20B6, 0x28B6, 0x2CB6))
 
 
 def deferred_long(cp):
@@ -79,6 +79,7 @@ class GenericHDA2Startup(RadarHDA2Startup):
     ContinuousECUStartup.__init__(self, cp, callbacks, address=0x730, bus=1,
                                   label='Ordinary HDA-II LONG', clock=clock, keeper_factory=keeper_factory)
     self.stock_cp = stock_copy(cp)
+    self.stock_monitor = None
 
   def continuity_required(self):
     return required(self.cp)
@@ -101,6 +102,9 @@ class GenericHDA2Startup(RadarHDA2Startup):
     configs[0]['safetyParam'] |= 0x800
     if long_aol:
       expected['alternativeExperience'] = 32
+      from opendbc.car.hyundai.canfd_stock_aol import CARNIVAL_MAIN_SET
+      if configs[0]['safetyParam'] == 0x28B6 and ci.CP.safetyConfigs[0].safetyParam == CARNIVAL_MAIN_SET:
+        configs[0]['safetyParam'] = CARNIVAL_MAIN_SET
     if ci.CP.to_dict() != expected:
       raise RuntimeError('Ordinary HDA-II finalization changed unrelated CarParams')
     if long_aol and ci.CP.safetyConfigs[0].safetyParam == 0x895:
@@ -146,13 +150,31 @@ class GenericHDA2Startup(RadarHDA2Startup):
         restored = not (self.session_attempted or self.disable_attempted) or self._restore()
       except Exception:
         restored = False
+      # A negative reply is not evidence of restored stock control. Never
+      # reuse the published LONG configuration for a factory cruise session.
+      if (self.disable_attempted and self.conditions_rejected and
+          carnival_long(ci.CP) and
+          ci.CS.out.gearShifter == CarState.GearShifter.park and ci.CS.out.standstill):
+        self.outcome = Outcome.STOCK_RESTART_PENDING
+        self.floor_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+        self.stock_monitor = type(ci)(self.stock_cp)
+        return
       self.outcome = Outcome.ABORT_UNCERTAIN
       if not restored:
         raise RuntimeError('Ordinary HDA-II pending takeover failed; stock restoration unverified') from None
       raise
 
+  def stock_restart_ready(self, can_list, now_ns):
+    if self.outcome is not Outcome.STOCK_RESTART_PENDING or self.closed or self.stock_monitor is None:
+      return False
+    state = self.stock_monitor.update(can_list)
+    # Wait for the diagnostic session to expire and verify live factory SCC
+    # and camera traffic independently of the LONG parser.
+    return (now_ns - self.floor_ns >= 5_500_000_000 and state.standstill and state.gearShifter == CarState.GearShifter.park and
+            not state.accFaulted and not state.cruiseState.enabled and self.sources_current(self.stock_monitor, now_ns))
+
   def before_control(self, **context):
-    if self.outcome is Outcome.PENDING:
+    if self.outcome in (Outcome.PENDING, Outcome.STOCK_RESTART_PENDING):
       self.check()
       return False
     return super().before_control(**context)

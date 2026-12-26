@@ -1,5 +1,6 @@
 """Authenticated local projection of the shared saved-feature owner."""
 
+from openpilot.starpilot.car.hyundai.settings import AEB_ICON_KEYS
 from openpilot.starpilot.ui.lane_change_feature import confirm_question as lane_change_question
 
 from collections.abc import Callable
@@ -14,29 +15,30 @@ import threading
 import time
 from typing import Protocol, cast
 
+from openpilot.starpilot.galaxy import tesla_vehicle_text
+from openpilot.starpilot.galaxy.tesla_controls import GalaxyTeslaControls
 from openpilot.starpilot.ui.feature_settings_owner import FeatureSettingsOwner, AGGRESSIVE_COOLING_KEY
+from openpilot.starpilot.ui.torque_feature import valid_torque_step
 from openpilot.starpilot.galaxy.setting_descriptions import description
 from openpilot.starpilot.galaxy.settings_mode import read_mode, save_mode
 from openpilot.starpilot.galaxy.restart_needs import PendingRestarts, tracked as restart_tracked
 from openpilot.starpilot.galaxy.localization_settings import LocalizationSettingsOwner
-from openpilot.starpilot.conditional_mode.policy import ModeChoice
-from openpilot.starpilot.conditional_mode.preferences import PreferenceError, decode_preferences
-from openpilot.starpilot.conditional_mode.runtime_settings import read_mode_sources
 from openpilot.starpilot.ui.controller_feature import SETUP_ACTION, SETUP_QUESTION
 from openpilot.starpilot.ui.vehicle_bool import VEHICLE_BOOL_KEYS, confirmation_question as vehicle_question
 from openpilot.starpilot.ui.conditional_feature import confirmation_question as conditional_question
-from openpilot.starpilot.ui.appearance_owner import AppearanceOwner, LABELS as APPEARANCE_LABELS
+from openpilot.starpilot.ui.appearance_owner import AppearanceOwner, BORDER_MOTION, LABELS as APPEARANCE_LABELS
 from openpilot.starpilot.ui.display_owner import AUTO_PREFIX as DISPLAY_AUTO_PREFIX, DisplayOwner, LABELS as DISPLAY_LABELS
 from openpilot.starpilot.ui.sounds_owner import SoundsOwner
 from openpilot.starpilot.ui.power_owner import PowerOwner, HOURS, VOLTS, POWER_KEYS, confirm_question as power_question
 from openpilot.starpilot.audio.alert_volume import SPECS as SOUND_SPECS
 from openpilot.starpilot.ui.presentation import Profile
 from openpilot.common.hardware import HARDWARE
+from openpilot.starpilot.speed_limits.runtime_settings import ADVANCE_KEYS
 from openpilot.starpilot.ui.feature_settings_state import (
   FeatureRow, FeatureSettingsRequest, SettingLevel, setting_levels, FEATURE_CONFIRM_ACTIONS, is_heading, is_long_confirm_action, row_change, row_default,
 )
 from openpilot.starpilot.saved_source import read_saved
-from openpilot.starpilot.galaxy.device_settings import CALIBRATION_RESET, DRIVER_MONITORING_RESET, KEY as VOACC_KEY, HOLD_KEY, DeviceSettingsOwner
+from openpilot.starpilot.galaxy.device_settings import CALIBRATION_RESET, DRIVER_MONITORING_RESET, KEY as VOACC_KEY, HOLD_KEY, SAFE_MODE, DeviceSettingsOwner
 from openpilot.starpilot.speed_limits.vision_gate import diagnostic_choice_enabled
 from openpilot.starpilot.parked_evidence import ParkedEvidence, RESUME_SKEW_NS, fresh_offroad, host_parked
 from openpilot.starpilot.ui.pip_owner import EDITOR as PIP_EDITOR, FORMAT_PREFIX as PIP_FORMAT_PREFIX, RESET as PIP_RESET, PiPOwner, validated_editor_draft
@@ -49,21 +51,22 @@ PAGES = frozenset(("hub", "developer", "localization", "starport_options", "vehi
                    "slc", "lane", "lane_change", "profiles", "profiles/developer", "personalities",
                    "traffic", "aggressive", "standard", "relaxed",
                    "curve", "torque", "torque/developer", "tuning", "torque/bluepilot", "aol", "wheel", "appearance", "display",
-                   "data", "power", "sounds", "pip", "sentry", "vasm",
-                   "conditional", "conditional/cem",
+                   "data", "recording", "power", "sounds", "pip", "sentry", "vasm",
                    *(f"{name}/{category}" for name in ("traffic", "aggressive", "standard", "relaxed")
                      for category in ("acceleration", "braking", "following"))))
-CONFIRM_ACTIONS = (FEATURE_CONFIRM_ACTIONS - {SETUP_ACTION}) | {DRIVER_MONITORING_RESET, CALIBRATION_RESET}
+CONFIRM_ACTIONS = (FEATURE_CONFIRM_ACTIONS - {SETUP_ACTION}) | {*AEB_ICON_KEYS.values(), SAFE_MODE, DRIVER_MONITORING_RESET, CALIBRATION_RESET}
 MAX_VIEWS = 64
 MAX_INTENTS = 64
 TTL = 60.0
 ALPHA_STATUS_TTL = 5.0
+READ_CONTEXT_TTL = 0.5
+CHILD_PAGES_TTL = 5.0
 
 # Android Auto lists binary controls only.
 CAR_CONTROL_SECTIONS = (
   ("lateral", "Lateral (Steering)", ("aol", "lane_change", "lane", "torque", "torque/developer")),
   ("longitudinal", "Longitudinal (Speed & Following)",
-   ("profiles", "conditional", "curve", "slc", "aggressive", "standard", "relaxed", "traffic")),
+   ("profiles", "curve", "slc", "aggressive", "standard", "relaxed", "traffic")),
   ("wheel", "Wheel Controls", ("wheel",)),
   ("visual", "Visual (Display & UI)", ("display", "appearance", "pip")),
   ("sounds", "Sounds & Alerts", ("sounds",)),
@@ -135,7 +138,9 @@ def _qualified(ctx: AuthorityContext, group: str, *, params=None) -> bool:
       return bool((cp.openpilotLongitudinalControl or ctx.configuration_longitudinal) and not cp.notCar and not cp.dashcamOnly and not cp.passive)
     if group == "slc":
       from openpilot.starpilot.car.hyundai.software_cruise_settings import slc_configurable
-      return bool((cp.openpilotLongitudinalControl or ctx.configuration_longitudinal or slc_configurable(cp, params)) and
+      from openpilot.starpilot.car.hyundai.stock_slc_settings import slc_configurable as stock_slc_configurable
+      return bool((cp.openpilotLongitudinalControl or ctx.configuration_longitudinal or slc_configurable(cp, params) or
+                   (cp.carFingerprint == "HYUNDAI_I30_2026" and stock_slc_configurable(cp, params))) and
                   not cp.notCar and not cp.dashcamOnly and not cp.passive)
     if group == "long":
       return bool((cp.openpilotLongitudinalControl or ctx.configuration_longitudinal) and
@@ -156,10 +161,10 @@ def _onroad_preference(page: str, key: str) -> bool:
   # Regular saved choices are consumed by their runtime owners. Only explicit
   # multi-key reset/repair operations need the offroad transaction boundary;
   # their owners independently recheck that requirement at commit time.
-  return bool(page not in ("starport_options", "power") and key and key != SETUP_ACTION and key not in (
-    VOACC_KEY, HOLD_KEY, DRIVER_MONITORING_RESET, CALIBRATION_RESET, "IsRhdDetected", "AlphaLongitudinalEnabled",
-    "ToyotaDashDistanceSync", "reset_profiles", "curve_reset", "slc_reset",
-    "conditional:reset", "conditional:manual_reset",
+  return bool(page not in ("starport_options", "power", "recording") and key not in AEB_ICON_KEYS.values() and key and key != SETUP_ACTION and key not in (
+    VOACC_KEY, HOLD_KEY, SAFE_MODE, DRIVER_MONITORING_RESET, CALIBRATION_RESET, "IsRhdDetected", "AlphaLongitudinalEnabled",
+    "ToyotaDashDistanceSync", "ToyotaFarRadarLead", "EarlyRadarLead", "AutoResumeStopSigns", "reset_profiles", "curve_reset", "slc_reset",
+    "conditional:reset",
   ) and not is_long_confirm_action(key) and not key.startswith("torque_repair:"))
 
 
@@ -318,9 +323,9 @@ class LiveContextSource:
       self.lock.acquire()
     return self._messages() if refreshed and not self.closed else None
 
-  def configuration_allowed(self) -> bool:
+  def configuration_allowed(self, *, offroad: bool | None = None) -> bool:
     """Allow configuration in effective offroad mode or a fresh stationary Park."""
-    if self.offroad():
+    if self.offroad() if offroad is None else offroad:
       return True
     with self.lock:
       if self.closed:
@@ -379,10 +384,11 @@ class LiveContextSource:
     return cp, cp_raw if readable else None
 
   def sample(self) -> AuthorityContext:
-    parked = self.configuration_allowed()
+    offroad = self.offroad()
+    parked = self.configuration_allowed(offroad=offroad)
     cp, cp_raw = self.runtime_vehicle()
     editing_saved = configurable_long = configuration_vehicle = configuration_only = False
-    if parked and self.offroad():
+    if parked and offroad:
       from openpilot.starpilot.galaxy.vehicle_configuration import settings_configuration
       physical = cp
       cp, cp_raw, editing_saved, configurable_long = settings_configuration(self.params, physical, cp_raw)
@@ -401,6 +407,7 @@ class _View:
   rows: tuple[FeatureRow, ...]
   cp_raw: bytes | None
   expires: float
+  digest: bytes = b""
 
 
 @dataclass(frozen=True)
@@ -470,7 +477,7 @@ def _alpha_long_rows(page: str, cp, source: tuple[FeatureRow, ...], *, slc_avail
       return False
     if key == SYNC:
       return (row.reason or "").startswith(LONG_MISSING)
-    if (key in (CLOSE, GAP, VOACC_KEY, HOLD_KEY, "conditional:mode", "CustomCruise", "CustomCruiseLong") or
+    if (key in (CLOSE, GAP, VOACC_KEY, HOLD_KEY, "CustomCruise", "CustomCruiseLong") or
         key.startswith(("conditional:cem:", "long_reset:"))):
       return True
     if group == "slc":
@@ -501,13 +508,19 @@ def _alpha_long_rows(page: str, cp, source: tuple[FeatureRow, ...], *, slc_avail
   return tuple(rows), frozenset(locked), choices
 
 
+# Occasional settings Galaxy keeps out of Simple mode. The device pages are unchanged.
+GALAXY_ADVANCED = {
+  "display": frozenset(("KeepScreenOnGpuLoading", "RetainCameraSaturation", "DeveloperSidebar", "StockConfidenceBallWidget",
+                        "HidePersonalityAlerts")),
+  "slc": frozenset(ADVANCE_KEYS),
+}
+
+
 def _projection(row: FeatureRow, default_level: SettingLevel = SettingLevel.SIMPLE) -> dict:
   # This read-only row has no setting key. Give the cable shortcut a stable target without making the row editable.
   anchor = row.key
-  if row.status and row.links:
-    from openpilot.starpilot.ui.tesla_set_speed_feature import CABLE_LINKS
-    if row.links == CABLE_LINKS:
-      anchor = "tesla-cable-status"
+  if row.status and row.label == "Tesla CAN add-on cable":
+    anchor = "tesla-cable-status"
   return {"id": anchor, "level": row.level if row.level is not None else default_level, "label": row.label,
           "value": row.value, "choices": list(row.choices), "step": row.step,
           "minimum": row.minimum, "maximum": row.maximum, "unit": row.unit,
@@ -597,6 +610,10 @@ def _question(row: FeatureRow, request: FeatureSettingsRequest) -> str:
     return f"Reapply saved torque values ({row.value}) with the current vehicle tune?"
   if key == "LateralControllerSelection":
     return f"Select {request.value}? The controller and its feedback state are created when the driving process starts."
+  if key == SAFE_MODE:
+    if request.value == "On":
+      return "Turn on Safe Mode? This limits StarPilot features and may return acceleration and braking to factory cruise control on the next drive."
+    return "Turn off Safe Mode? Saved StarPilot features, including supported acceleration and braking control, may resume on the next drive."
   if key == SETUP_ACTION:
     return SETUP_QUESTION
   if key.startswith("torque_"):
@@ -607,7 +624,7 @@ def _question(row: FeatureRow, request: FeatureSettingsRequest) -> str:
   if key.startswith("lane_change:"):
     return lane_change_question(request)
   if key in VEHICLE_BOOL_KEYS:
-    return vehicle_question(request)
+    return tesla_vehicle_text.question(request) or vehicle_question(request)
   if key == "ToyotaAutoHold":
     return f"Set automatic brake hold to {request.value}? The next startup configures the required brake-hold safety permissions."
   value = f"{request.value} {row.unit}".rstrip()
@@ -615,8 +632,9 @@ def _question(row: FeatureRow, request: FeatureSettingsRequest) -> str:
 
 
 class SettingsGateway:
-  def __init__(self, params, context: ContextSource | None = None, *, clock=time.monotonic, starport=None):
+  def __init__(self, params, context: ContextSource | None = None, *, clock=time.monotonic, starport=None, share_reads=False):
     self.params = params
+    self.share_reads = share_reads
     self.context = context if context is not None else LiveContextSource(params)
     self.clock = clock
     self.starport = starport
@@ -626,6 +644,9 @@ class SettingsGateway:
     self.intents: dict[str, _Intent] = {}
     self.restarts = PendingRestarts(params)
     self._alpha_off_recent, self._alpha_off_until = False, float("-inf")
+    self._cache_lock = threading.RLock()
+    self._read = (None, float("-inf"))
+    self._children = (None, float("-inf"), {})
 
   def restart_needs(self) -> dict:
     return self.restarts.status()
@@ -643,7 +664,7 @@ class SettingsGateway:
     with self.lock:
       ctx = self.context.sample()
       sections = []
-      for page in ("torque", "torque/developer", "lane", "lane_change", "aol", "conditional", "profiles", "slc", "curve"):
+      for page in ("torque", "torque/developer", "lane", "lane_change", "aol", "profiles", "slc", "curve"):
         state = self._state(page, ctx)
         sections.append({"title": state.title,
                          "rows": [{"label": row.label, "value": row.value} for row in state.rows[:64]]})
@@ -659,6 +680,42 @@ class SettingsGateway:
   def _context(self, page: str) -> AuthorityContext:
     return self.context.sample()
 
+  def _read_context(self) -> AuthorityContext:
+    """Page reads in one burst share a sample. A save always takes its own."""
+    if not self.share_reads:
+      return self.context.sample()
+    with self._cache_lock:
+      ctx, until = self._read
+      if ctx is None or self.clock() >= until:
+        ctx = self.context.sample()
+        self._read = (ctx, self.clock() + READ_CONTEXT_TTL)
+      return ctx
+
+  def _child_pages(self, ctx: AuthorityContext) -> dict:
+    """Sub-menu pages built for badges and visibility, kept briefly for the same vehicle state."""
+    if not self.share_reads:
+      return {}
+    scope = (ctx.parked, ctx.cp_raw, ctx.metric, ctx.editing_saved_vehicle, ctx.configuration_longitudinal,
+             ctx.configuration_vehicle, ctx.configuration_only, getattr(self._plain, "on", False))
+    known, until, pages = self._children
+    if known != scope or self.clock() >= until:
+      pages = {}
+      self._children = (scope, self.clock() + CHILD_PAGES_TTL, pages)
+    return pages
+
+  def warm(self) -> None:
+    ctx = self._read_context()
+    for page in PAGES:
+      try:
+        self._state(page, ctx)
+      except (SettingsUnavailable, OSError, ValueError, RuntimeError, AttributeError, KeyError, TypeError):
+        pass
+
+  def forget_reads(self) -> None:
+    with self._cache_lock:
+      self._read = (None, float("-inf"))
+      self._children = (None, float("-inf"), {})
+
   def _owner(self, ctx: AuthorityContext, *, live: bool = False,
              session_valid: Callable[[], bool] = lambda: True) -> FeatureSettingsOwner:
     def current() -> AuthorityContext:
@@ -671,7 +728,7 @@ class SettingsGateway:
         return False
       fresh = self.context.sample() if live else ctx
       return fresh.cp_raw == ctx.cp_raw and _qualified(fresh, group, params=self.params)
-    return FeatureSettingsOwner(self.params, authorized,
+    owner = FeatureSettingsOwner(self.params, authorized,
                                 learning_messages=lambda: self.context._messages() if isinstance(self.context, LiveContextSource) else None,
                                 vehicle_fingerprint=lambda: getattr(current().cp, "carFingerprint", None),
                                 vehicle_params=lambda: current().cp,
@@ -680,68 +737,52 @@ class SettingsGateway:
                                 configuration_longitudinal=lambda: current().configuration_longitudinal,
                                 configuration_vehicle=lambda: current().configuration_vehicle,
                                 galaxy=lambda: not current().editing_saved_vehicle)
+    if tesla_vehicle_text.is_tesla(getattr(ctx.cp, 'carFingerprint', None)):
+      owner.wheel.tesla = owner.tesla_screen.controls = GalaxyTeslaControls(owner)
+    return owner
 
-  def _pip_owner(self, ctx: AuthorityContext, *, live: bool = False,
-                 session_valid: Callable[[], bool] = lambda: True) -> PiPOwner:
-    def parked() -> bool:
+  def _same_vehicle_authority(self, ctx: AuthorityContext, *, live: bool,
+                              session_valid: Callable[[], bool], parked_only: bool = False) -> Callable[[], bool]:
+    def authorized() -> bool:
       if not session_valid():
         return False
       fresh = self.context.sample() if live else ctx
-      return fresh.cp_raw == ctx.cp_raw
+      return (not parked_only or fresh.parked) and fresh.cp_raw == ctx.cp_raw
+    return authorized
+
+  def _pip_owner(self, ctx: AuthorityContext, *, live: bool = False,
+                 session_valid: Callable[[], bool] = lambda: True) -> PiPOwner:
+    parked = self._same_vehicle_authority(ctx, live=live, session_valid=session_valid)
     return PiPOwner(self.params, parked, lambda: False)
 
   def _appearance_owner(self, ctx: AuthorityContext, *, live: bool = False,
                         session_valid: Callable[[], bool] = lambda: True) -> AppearanceOwner:
-    def authorized() -> bool:
-      if not session_valid():
-        return False
-      fresh = self.context.sample() if live else ctx
-      return fresh.cp_raw == ctx.cp_raw
-    return AppearanceOwner(self.params, authorized)
+    authorized = self._same_vehicle_authority(ctx, live=live, session_valid=session_valid)
+    return AppearanceOwner(self.params, authorized, vehicle_params=lambda: ctx.cp)
 
   def _sounds_owner(self, ctx: AuthorityContext, *, live: bool = False,
                     session_valid: Callable[[], bool] = lambda: True) -> SoundsOwner:
-    def authorized() -> bool:
-      if not session_valid():
-        return False
-      fresh = self.context.sample() if live else ctx
-      return fresh.cp_raw == ctx.cp_raw
+    authorized = self._same_vehicle_authority(ctx, live=live, session_valid=session_valid)
     return SoundsOwner(self.params, authorized)
 
   def _power_owner(self, ctx: AuthorityContext, *, live: bool = False,
                    session_valid: Callable[[], bool] = lambda: True) -> PowerOwner:
-    def parked() -> bool:
-      if not session_valid():
-        return False
-      fresh = self.context.sample() if live else ctx
-      return fresh.parked and fresh.cp_raw == ctx.cp_raw
+    parked = self._same_vehicle_authority(ctx, live=live, session_valid=session_valid, parked_only=True)
     return PowerOwner(self.params, parked)
 
   def _display_owner(self, ctx: AuthorityContext, *, live: bool = False,
                      session_valid: Callable[[], bool] = lambda: True) -> DisplayOwner:
-    def parked() -> bool:
-      if not session_valid():
-        return False
-      fresh = self.context.sample() if live else ctx
-      return fresh.cp_raw == ctx.cp_raw
+    parked = self._same_vehicle_authority(ctx, live=live, session_valid=session_valid)
     return DisplayOwner(self.params, parked)
 
   def _sentry_owner(self, ctx: AuthorityContext, *, live: bool = False,
                     session_valid: Callable[[], bool] = lambda: True) -> SentryOwner:
-    def parked() -> bool:
-      if not session_valid():
-        return False
-      fresh = self.context.sample() if live else ctx
-      return fresh.cp_raw == ctx.cp_raw
+    parked = self._same_vehicle_authority(ctx, live=live, session_valid=session_valid)
     return SentryOwner(self.params, parked)
 
   def _vasm_owner(self, ctx: AuthorityContext, *, live: bool = False,
                   session_valid: Callable[[], bool] = lambda: True) -> VASMOwner:
-    def parked() -> bool:
-      if not session_valid():
-        return False
-      fresh = self.context.sample() if live else ctx
-      return fresh.cp_raw == ctx.cp_raw
+    parked = self._same_vehicle_authority(ctx, live=live, session_valid=session_valid)
     return VASMOwner(self.params, parked)
 
   def _device_settings_owner(self, ctx: AuthorityContext, *, live: bool = False,
@@ -827,9 +868,15 @@ class SettingsGateway:
     return replace(state, rows=rows), locked, choices, True
 
   def _page_state(self, page: str, ctx: AuthorityContext):
+    state = self._owner_state(page, ctx)
+    advanced = GALAXY_ADVANCED.get(page, ())
+    return replace(state, rows=tuple(replace(row, level=SettingLevel.ADVANCED) if row.key in advanced else row
+                                     for row in state.rows)) if advanced else state
+
+  def _owner_state(self, page: str, ctx: AuthorityContext):
     if page == "localization":
       return self._localization_owner(ctx).snapshot(include_temperature=True)
-    if page == "starport_options":
+    if page in ("starport_options", "recording"):
       return self._device_settings_owner(ctx).snapshot(page)
     if page == "developer":
       state = self._appearance_owner(ctx).developer_snapshot()
@@ -850,7 +897,10 @@ class SettingsGateway:
                                           metric=ctx.metric, configure_while_driving=True)
       return replace(state, title="Power & Cooling", rows=rows + tuple(cooling.rows))
     if page == "display":
-      return self._display_owner(ctx).snapshot(Profile.COMPACT if HARDWARE.get_device_type() == "mici" else Profile.LARGE)
+      state = self._display_owner(ctx).snapshot(Profile.COMPACT if HARDWARE.get_device_type() == "mici" else Profile.LARGE)
+      appearance = self._appearance_owner(ctx).snapshot(Profile.COMPACT, include_large=True)
+      motion = self._appearance_owner(ctx).snapshot(Profile.COMPACT)
+      return replace(state, rows=state.rows + appearance.rows + tuple(row for row in motion.rows if row.key in BORDER_MOTION))
     if page == "pip":
       return self._pip_owner(ctx).snapshot(include_editor=True)
     if page == "sentry":
@@ -861,17 +911,8 @@ class SettingsGateway:
                                       system_long=_qualified(ctx, "long", params=self.params),
                                       lateral_context=_qualified(ctx, "lane") or (page == "lane" and _qualified(ctx, "lane_live")),
                                       metric=ctx.metric, configure_while_driving=True)
-    if page == "conditional/cem":
-      (document, readable), (experimental, experimental_readable), _ = read_mode_sources(self.params)
-      if readable and experimental_readable and experimental == b"1":
-        try:
-          mode = ModeChoice.STOCK if document is None else decode_preferences(document).mode
-        except PreferenceError:
-          mode = None
-        if mode is ModeChoice.STOCK:
-          # Enhanced Stops also uses these two settings outside Automatic.
-          state = replace(state, rows=tuple(row for row in state.rows if not row.key.startswith("conditional:cem:") or
-                                            row.key in ("conditional:cem:stop_lights", "conditional:cem:model_stop_s")))
+    if page == "vehicle":
+      state = replace(state, rows=tuple(tesla_vehicle_text.vehicle_rows(state.rows, self.params)))
     if page == "data":
       state = replace(state, title="Data & Connections")
     if page == "hub":
@@ -896,10 +937,14 @@ class SettingsGateway:
     self.views = {key: value for key, value in self.views.items() if value.expires > now}
     self.intents = {key: value for key, value in self.intents.items() if value.expires > now}
 
-  def page(self, page: str, token: str, generation: bytes) -> dict:
+  def page(self, page: str, token: str, generation: bytes, known: str | None = None) -> dict:
+    with self._cache_lock:
+      return self._render_page(page, token, generation, known)
+
+  def _render_page(self, page: str, token: str, generation: bytes, known: str | None = None) -> dict:
     if page not in PAGES:
       raise SettingsUnavailable("Unknown page")
-    ctx = self._context(page)
+    ctx = self._read_context()
     state, alpha_locked, alpha_choices, _, cable_locked = self._state_marks(page, ctx)
     editor = None
     if page == "vasm":
@@ -912,12 +957,6 @@ class SettingsGateway:
       row_dependencies = state.rows[0].dependencies if state.rows else None
       if row_dependencies is not None and editor_dependencies != row_dependencies:
         raise SettingsChanged("Saved camera crop changed")
-    with self.lock:
-      self._clean()
-      if len(self.views) >= MAX_VIEWS:
-        self.views.pop(next(iter(self.views)))
-      view_id = secrets.token_urlsafe(24)
-      self.views[view_id] = _View(_session_key(token), generation, page, state.rows, ctx.cp_raw, self.clock() + TTL)
     scope = hashlib.sha256(_session_key(token) + generation + (ctx.cp_raw or b"")).digest()
     result = {"page": page, "title": state.title, "subtitle": state.subtitle, "parked": state.parked, "level": state.level,
               "levels": sorted({state.row_level(row) for row in state.rows if not is_heading(row.key)}),
@@ -927,14 +966,17 @@ class SettingsGateway:
                         **({"alphaLong": True} if row.key in alpha_locked else {}),
                         **({"cableRequired": True} if row.key in cable_locked else {}),
                         **({"alphaLongChoices": alpha_choices[row.key]} if row.key in alpha_choices else {})}
-                       for row in state.rows], "view": view_id}
+                       for row in state.rows]}
     if page == "hub" or any(row.page for row in state.rows):
       rows_by_page = {page: state}
       visible: dict[str, bool] = {}
+      children = self._child_pages(ctx)
 
       def page_state(name: str):
         if name not in rows_by_page:
-          rows_by_page[name] = self._state(name, ctx)
+          if name not in children:
+            children[name] = self._state(name, ctx)
+          rows_by_page[name] = children[name]
         return rows_by_page[name]
 
       def presentation_page(name: str):
@@ -985,6 +1027,21 @@ class SettingsGateway:
       result["editor"] = editor
       result["editorRow"] = next((index for index, row in enumerate(state.rows)
                                   if row.key == PIP_EDITOR and row.available), -1)
+    digest = hashlib.sha256(repr(result).encode()).digest()
+    session = _session_key(token)
+    with self.lock:
+      self._clean()
+      held = self.views.get(known) if known else None
+      if (known is not None and held is not None and held.digest == digest and held.session == session and held.generation == generation and
+          held.page == page and held.cp_raw == ctx.cp_raw and held.rows == state.rows):
+        del self.views[known]
+        self.views[known] = replace(held, expires=self.clock() + TTL)
+        return {"page": page, "unchanged": True, "view": known}
+      if len(self.views) >= MAX_VIEWS:
+        self.views.pop(next(iter(self.views)))
+      view_id = secrets.token_urlsafe(24)
+      self.views[view_id] = _View(session, generation, page, state.rows, ctx.cp_raw, self.clock() + TTL, digest)
+    result["view"] = view_id
     return result
 
   def preview(self, view_id: str, index: int, direction: int, token: str, generation: bytes,
@@ -1032,7 +1089,7 @@ class SettingsGateway:
         if not math.isfinite(number) or not row.minimum <= number <= row.maximum:
           raise SettingsChanged("Value outside setting range")
         steps = (number - row.minimum) / row.step
-        if not math.isclose(steps, round(steps), rel_tol=0, abs_tol=1e-7):
+        if not math.isclose(steps, round(steps), rel_tol=0, abs_tol=1e-7) and not valid_torque_step(row, number):
           raise SettingsChanged("Value does not match setting step")
         selected = str(number)
       elif row.choices:
@@ -1045,7 +1102,7 @@ class SettingsGateway:
     elif special:
       if direction != 0:
         raise SettingsChanged("Invalid action")
-      value = ("Off" if row.value == "On" else "On") if row.key == SETUP_ACTION else "confirm"
+      value = ("Off" if row.value == "On" else "On") if row.key in (SETUP_ACTION, SAFE_MODE, *AEB_ICON_KEYS.values()) else "confirm"
       if row.key == "torque:surface:reset":
         value = "Reset"
       if row.key == VASM_ANNOTATION:
@@ -1097,7 +1154,10 @@ class SettingsGateway:
               *, session_valid: Callable[[], bool] = lambda: True) -> bool:
     with self.lock:
       intent = self.intents.get(intent_id)
-    saved = self._confirm(intent_id, token, generation, session_valid=session_valid)
+    try:
+      saved = self._confirm(intent_id, token, generation, session_valid=session_valid)
+    finally:
+      self.forget_reads()
     if saved is True and intent is not None:
       try:
         key = intent.row_key if restart_tracked(intent.row_key) else intent.request.key
@@ -1129,7 +1189,7 @@ class SettingsGateway:
         raise SettingsChanged("Default or saved settings changed")
     if intent.page == "pip":
       return self._pip_owner(ctx, live=True, session_valid=session_valid).apply(intent.request)
-    if intent.page == "developer" and intent.request.key in (VOACC_KEY, HOLD_KEY, DRIVER_MONITORING_RESET, CALIBRATION_RESET):
+    if intent.page == "developer" and intent.request.key in (VOACC_KEY, HOLD_KEY, SAFE_MODE, DRIVER_MONITORING_RESET, CALIBRATION_RESET):
       return self._device_settings_owner(ctx, live=True, session_valid=session_valid).apply(intent.request)
     if intent.page in ("appearance", "developer"):
       return self._appearance_owner(ctx, live=True, session_valid=session_valid).apply(intent.request)
@@ -1138,6 +1198,8 @@ class SettingsGateway:
     if intent.page == "power" and intent.request.key != AGGRESSIVE_COOLING_KEY:
       return self._power_owner(ctx, live=True, session_valid=session_valid).apply(_power_request(intent.request))
     if intent.page == "display":
+      if intent.request.key in APPEARANCE_LABELS or intent.request.key in BORDER_MOTION or intent.request.key == "CameraView":
+        return self._appearance_owner(ctx, live=True, session_valid=session_valid).apply(intent.request)
       return self._display_owner(ctx, live=True, session_valid=session_valid).apply(intent.request)
     if intent.page == "sentry":
       return self._sentry_owner(ctx, live=True, session_valid=session_valid).apply(intent.request)
@@ -1145,7 +1207,7 @@ class SettingsGateway:
       return self._vasm_owner(ctx, live=True, session_valid=session_valid).apply(intent.request)
     if intent.page == "localization":
       return self._localization_owner(ctx, live=True, session_valid=session_valid).apply(intent.request)
-    if intent.page == "starport_options":
+    if intent.page in ("starport_options", "recording"):
       return self._device_settings_owner(ctx, live=True, session_valid=session_valid).apply(intent.request)
     from openpilot.starpilot.ui.preap_radar_feature import DEVICE_ONLY
     if intent.request.key in DEVICE_ONLY:

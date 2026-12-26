@@ -3,6 +3,7 @@ from opendbc.car.structs import car
 from opendbc.car import DT_CTRL, structs
 from opendbc.car.car_helpers import interfaces
 from opendbc.car.interfaces import MAX_CTRL_SPEED
+from opendbc.car.tesla.preap.aol import no_pedal_acc_qualified
 from opendbc.car.toyota.values import ToyotaFlags
 from opendbc.car.toyota.pedal import supports_standstill_resume
 
@@ -19,11 +20,15 @@ NetworkLocation = structs.CarParams.NetworkLocation
 class CarEvents:
   def __init__(self, CP: structs.CarParams):
     self.CP = CP
+    self.preap_no_pedal = CP.brand == "tesla" and no_pedal_acc_qualified(CP)
     self.event_rules = event_rules(CP)
     self.toyota_pedal_resume = supports_standstill_resume(CP)
 
-    from opendbc.car.gm.values import is_volt_cc_profile
+    from opendbc.car.gm.values import camera_acc_pedal_profile, is_volt_cc_profile
     self.volt_cc_profile = CP.brand == "gm" and is_volt_cc_profile(CP)
+    pedal = camera_acc_pedal_profile(CP) if CP.brand == "gm" and CP.autoResumeSng else None
+    self.volt_pedal_resume = pedal is not None and pedal.topology == "ascm" and pedal.longitudinal
+    self.resume_frames = 0
     self.steering_unpressed = 0
     self.low_speed_alert = False
     self.no_steer_warning = False
@@ -98,7 +103,14 @@ class CarEvents:
       if self.CP.minEnableSpeed > 0. and CS.vEgo < self.CP.minEnableSpeed and not (CS.standstill and CS.brakePressed and
                                                    self.CP.networkLocation == NetworkLocation.fwdCamera):
         events.add(EventName.belowEngageSpeed)
-      if CS.cruiseState.standstill:
+        # Withdraw the enabled request too so the Volt CC controller sends CANCEL.
+        if self.volt_cc_profile and self.CP.openpilotLongitudinalControl and CC.enabled:
+          events.add(EventName.pcmDisable)
+      # A stopped lead is not a request for driver input. Allow one second for
+      # the Volt to exit ACC standstill after Controls requests automatic resume.
+      automatic = self.volt_pedal_resume and CC.enabled and CC.longActive and CS.cruiseState.standstill
+      self.resume_frames = self.resume_frames + 1 if automatic and CC.cruiseControl.resume else 0
+      if CS.cruiseState.standstill and (not automatic or self.resume_frames * DT_CTRL >= 1.0):
         events.add(EventName.resumeRequired)
 
     elif self.CP.brand == 'volkswagen':
@@ -209,6 +221,10 @@ class CarEvents:
 
     # we engage when pcm is active (rising edge)
     # enabling can optionally be blocked by the car interface
+    # Pedal-less ACC arms on a double pull, but still depends on factory cruise.
+    # Withdraw the host request as soon as card hands braking back to the driver.
+    if self.preap_no_pedal and CS_prev.cruiseState.enabled and not CS.cruiseState.enabled:
+      events.add(EventName.pcmDisable)
     if pcm_enable:
       if CS.cruiseState.enabled and not CS_prev.cruiseState.enabled and not CS.blockPcmEnable:
         events.add(EventName.pcmEnable)

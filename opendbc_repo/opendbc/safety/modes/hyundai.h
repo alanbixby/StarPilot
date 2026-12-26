@@ -194,6 +194,9 @@ static uint32_t hyundai_get_checksum(const CANPacket_t *msg) {
     if (msg->addr == 0x394U) {
       chksum = msg->data[6] & 0xFU;
     }
+    if (msg->addr == 0x38DU) {
+      chksum = msg->data[7];
+    }
     if (msg->addr == 0x421U) {
       chksum = msg->data[7] >> 4;
     }
@@ -211,7 +214,13 @@ static uint32_t hyundai_compute_checksum(const CANPacket_t *msg) {
     result = hyundai_common_canfd_compute_checksum(msg);
   } else {
     uint8_t chksum = 0;
-    if (hyundai_ray_pedal && (msg->addr == 0x201U)) {
+    if (msg->addr == 0x38DU) {
+      chksum = 0xFDU ^ 0xDFU;
+      for (int i = 0; i < 7; i++) {
+        chksum = crc8_update(chksum, msg->data[i], 0x1DU);
+      }
+      chksum ^= 0xDFU;
+    } else if (hyundai_ray_pedal && (msg->addr == 0x201U)) {
       chksum = hyundai_ray_pedal_checksum(msg);
     } else if (msg->addr == 0x386U) {
       // count the bits
@@ -271,6 +280,12 @@ static void hyundai_i30_slc_rx(const CANPacket_t *msg);
 
 // Classic radar ESCC (sunnypilot/opendbc d37d7157). Only mirror the physical module's latest brake fields.
 static bool hyundai_escc = false;
+static bool escc_direct_fca = false;
+static bool escc_fca_seen = false;
+static bool escc_fca_braking = false;
+static uint32_t escc_fca_ts = 0U;
+static uint8_t escc_fca_counter = 0U;
+static uint32_t escc_fca_last_rx = 0U;
 static bool escc_seen = false;
 static uint32_t escc_ts = 0U;
 static uint8_t escc_flags = 0U;
@@ -278,16 +293,39 @@ static uint8_t escc_decel = 0U;
 static bool escc_emergency = false;
 
 static bool escc_fresh(void) {
-  return escc_seen && (safety_get_ts_elapsed(microsecond_timer_get(), escc_ts) <= 60000U);
+  uint32_t now = microsecond_timer_get();
+  return escc_seen && (safety_get_ts_elapsed(now, escc_ts) <= 60000U) &&
+         (!escc_direct_fca || (escc_fca_seen && (safety_get_ts_elapsed(now, escc_fca_ts) <= 60000U)));
 }
 
 static void hyundai_rx_hook(const CANPacket_t *msg) {
   if (hyundai_escc && (msg->addr == 0x2ABU) && (msg->bus == 0U) && (GET_LEN(msg) == 8U)) {
-    escc_flags = msg->data[0];
-    escc_decel = msg->data[1];
-    escc_emergency = ((escc_flags & 0xC9U) != 0U) || (escc_decel != 0U) || (msg->data[7] != 0U);
+    if (!escc_direct_fca) {
+      escc_flags = msg->data[0];
+      escc_decel = msg->data[1];
+    }
+    // Even when the radar owns FCA11, a relayed emergency signal vetoes acceleration.
+    escc_emergency = ((msg->data[0] & 0xC9U) != 0U) || (msg->data[1] != 0U) || (msg->data[7] != 0U);
     escc_ts = microsecond_timer_get();
     escc_seen = true;
+  }
+  if (hyundai_escc && escc_direct_fca && (msg->addr == 0x38DU)) {
+    // A repeated or out-of-order counter must not clear a braking command.
+    uint8_t counter = (msg->data[4] >> 3U) & 0xFU;
+    uint8_t step = (counter + 15U - escc_fca_counter) % 15U;
+    if (counter < 15U) {
+      uint32_t now = microsecond_timer_get();
+      if (!escc_fca_seen || ((step > 0U) && (step <= 3U))) {
+        escc_fca_seen = true;
+        escc_fca_counter = counter;
+        escc_fca_ts = now;
+        escc_fca_braking = (msg->data[1] != 0U) || GET_BIT(msg, 20U) || GET_BIT(msg, 21U) || GET_BIT(msg, 31U);
+      } else if (safety_get_ts_elapsed(now, escc_fca_last_rx) > 60000U) {
+        // Re-seed after a gap. Require the next advancing sample before allowing SCC.
+        escc_fca_counter = counter;
+      }
+      escc_fca_last_rx = now;
+    }
   }
   // CLU11 and SCC12 are RX-checked, so only this hook sees them.
   hyundai_i30_slc_rx(msg);
@@ -662,6 +700,13 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
     tx = false;
   }
 
+  // During stock_ecu_check's relay transition the interceptor needs inactive host SCC to silence the radar.
+  const bool escc_starting = hyundai_escc && escc_direct_fca && (safety_mode_cnt <= 1U);
+  if (escc_starting && (((msg->addr == 0x420U) && (msg->data[1] != 0U)) ||  // VSetDis
+                        ((msg->addr == 0x389U) && ((msg->data[4] & 7U) != 4U)))) {  // ACCMode
+    tx = false;
+  }
+
   // ACCEL: safety check
   if ((msg->addr == 0x421U) && !hyundai_blended_alpha) {
     int desired_accel_raw = (((msg->data[4] & 0x7U) << 8) | msg->data[3]) - 1023U;
@@ -676,11 +721,13 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
     violation |= longitudinal_accel_checks(desired_accel_raw, HYUNDAI_LONG_LIMITS);
     violation |= longitudinal_accel_checks(desired_accel_val, HYUNDAI_LONG_LIMITS);
     if (hyundai_escc) {
+      // No ACCMode, StopReq or acceleration until the relay check is armed.
+      violation |= escc_starting && (((msg->data[1] & 0xE0U) != 0U) || (desired_accel_raw != 0) || (desired_accel_val != 0));
       violation |= !escc_fresh() || (hyundai_get_checksum(msg) != hyundai_compute_checksum(msg));
       violation |= (msg->data[0] != ((escc_flags & 0x30U) | ((escc_flags & 0x40U) >> 5U)));
       violation |= (aeb_decel_cmd != escc_decel) || (aeb_req != ((escc_flags & 8U) != 0U));
       violation |= (msg->data[6] & 0x3EU) != 0x20U;
-      violation |= escc_emergency && ((desired_accel_raw > 0) || (desired_accel_val > 0));
+      violation |= (escc_emergency || escc_fca_braking) && ((desired_accel_raw > 0) || (desired_accel_val > 0));
     } else {
       violation |= (aeb_decel_cmd != 0);
       violation |= aeb_req;
@@ -966,7 +1013,14 @@ static safety_config hyundai_init(uint16_t safety_param) {
   hyundai_non_scc_software_cruise = hyundai_non_scc_software_cruise_param(i30_param) &&
                                    ((alternative_experience == 0) || (alternative_experience == 32));
   const bool escc_requested = (safety_param & 0x0080U) != 0U;
-  const uint16_t base = escc_requested ? (safety_param & ~0x0080U) : i30_param;
+  // Only the Sonata Hybrid direct-FCA profile may suppress the cached SCC12 fields.
+  escc_direct_fca = (safety_param == 0x4086U) || (safety_param == 0x4486U) || (safety_param == 0x4C86U);
+  escc_fca_seen = false;
+  escc_fca_braking = false;
+  escc_flags = 0U;
+  escc_decel = 0U;
+  escc_emergency = false;
+  const uint16_t base = escc_requested ? (safety_param & ~(escc_direct_fca ? 0x4080U : 0x0080U)) : i30_param;
   const uint16_t param = hyundai_non_scc_software_cruise ? (base & ~0x0020U) : base;
   hyundai_escc = false;
   escc_seen = false;
@@ -1155,9 +1209,17 @@ static safety_config hyundai_init(uint16_t safety_param) {
       static const CanMsg escc_tx[] = {
         HYUNDAI_SCC_TX_MSGS(0, false, true)
       };
+      static const CanMsg escc_direct_tx[] = {
+        HYUNDAI_SCC_TX_MSGS(0, false, false)
+      };
       static RxCheck escc_rx[] = {
         HYUNDAI_COMMON_RX_CHECKS(false)
         {.msg = {{0x2AB, 0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, {0}, {0}}},
+      };
+      static RxCheck escc_direct_rx[] = {
+        HYUNDAI_COMMON_RX_CHECKS(false)
+        {.msg = {{0x2AB, 0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, {0}, {0}}},
+        {.msg = {{0x38D, 0, 8, 50U, .ignore_counter = true, .ignore_quality_flag = true}, {0}, {0}}},
       };
       static RxCheck escc_fcev_rx[] = {
         HYUNDAI_COMMON_RX_CHECKS(false)
@@ -1165,7 +1227,10 @@ static safety_config hyundai_init(uint16_t safety_param) {
         {.msg = {{0x2AB, 0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, {0}, {0}}},
       };
       SET_TX_MSGS(escc_tx, ret);
-      if (hyundai_fcev_gas_signal) {
+      if (escc_direct_fca) {
+        SET_TX_MSGS(escc_direct_tx, ret);
+        SET_RX_CHECKS(escc_direct_rx, ret);
+      } else if (hyundai_fcev_gas_signal) {
         SET_RX_CHECKS(escc_fcev_rx, ret);
       } else {
         SET_RX_CHECKS(escc_rx, ret);

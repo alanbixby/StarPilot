@@ -24,7 +24,7 @@ REFRESH_LONG_AOL_WORDS = frozenset((0x840C, 0x840E, 0x8C0C, 0x8C0E))
 LONG_AOL_WORDS = REFRESH_LONG_AOL_WORDS | frozenset(AOL_MARKER | 4 | gas | limits | lda for gas in (0, 1, 2) for limits in (0, 64) for lda in (0, 2048))
 
 ESCC_AOL_WORDS = frozenset(word | escc.MARKER for word in LONG_AOL_WORDS - REFRESH_LONG_AOL_WORDS)
-LONG_AOL_WORDS |= ESCC_AOL_WORDS
+LONG_AOL_WORDS |= ESCC_AOL_WORDS | {0x4486, 0x4C86}
 
 
 def ordinary_word(cp):
@@ -33,7 +33,11 @@ def ordinary_word(cp):
     return legacy_word(cp)
   word = stock_word(cp) | int(HyundaiSafetyFlags.LONG)
   if cp.carFingerprint in CLASSIC_LONG_IDS and len(cp.safetyConfigs) == 1:
-    word |= cp.safetyConfigs[0].safetyParam & escc.MARKER
+    if cp.carFingerprint == CAR.HYUNDAI_SONATA_HYBRID:
+      if cp.flags & HyundaiFlags.USE_FCA and cp.safetyConfigs[0].safetyParam & escc.MARKER:
+        word |= escc.MARKER | escc.DIRECT_FCA
+    else:
+      word |= cp.safetyConfigs[0].safetyParam & escc.MARKER
   return word
 
 
@@ -84,4 +88,4 @@ def native_accepts(cp, model, param):
 def independent_buttons_qualified(cp, *, marked_only=True):
   return bool(cp.carFingerprint in CLASSIC_LONG_IDS | REFRESH_LONG_IDS and qualified(cp, marked_only=marked_only) and
               cp.alternativeExperience in ((AOL_EXPERIENCE,) if marked_only else (0, AOL_EXPERIENCE)) and
-              (aol_word(cp) & ~escc.MARKER) in REFRESH_LONG_AOL_WORDS | {0xC04, 0xC05, 0xC06, 0xC44, 0xC45, 0xC46})
+              (aol_word(cp) & ~(escc.MARKER | escc.DIRECT_FCA)) in REFRESH_LONG_AOL_WORDS | {0xC04, 0xC05, 0xC06, 0xC44, 0xC45, 0xC46})

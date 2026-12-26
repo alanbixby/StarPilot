@@ -390,6 +390,7 @@ int main() {
         }
       }
     }
+    long_expected |= word == 0x4486U || word == 0x4C86U;
     bool button_expected = false;
     for (const uint16_t old_word : {0x1400U, 0x1C00U, 0x1440U, 0x1C40U, 0x1402U, 0x1C02U, 0x1441U, 0x1C41U, 0x1451U, 0x1C51U}) {
       button_expected |= word == (old_word | 0x20U);

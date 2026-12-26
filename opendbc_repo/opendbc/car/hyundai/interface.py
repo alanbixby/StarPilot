@@ -540,7 +540,14 @@ class CarInterface(CarInterfaceBase):
         self.CS.stock_cluster_status.update(can_packets)
     if self.CP.carFingerprint == CAR.HYUNDAI_ELANTRA_HEV_2024:
       self.CS.update_refresh_dashboard_limit(can_packets)
+    if self.CS.escc_fca11 is not None:
+      can_packets = self.CS.escc_fca11.filter(can_packets)
+    if self.CS.escc_missed and not self.CS.escc_late:
+      self.CS.escc_late = any(escc.relaying(frames) for _, frames in can_packets)
     ret = super().update(can_packets)
+    if self.CS.escc_late:
+      # Block deferred radar disable and engagement for the rest of this drive.
+      ret.canValid = False
     self.CS.finalize_blended_cancel(ret)
     return ret
 

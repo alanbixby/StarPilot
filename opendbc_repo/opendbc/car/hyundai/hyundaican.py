@@ -235,7 +235,11 @@ def create_acc_commands(packer, enabled, accel, upper_jerk, idx, hud_control, se
   if escc.selected(CP):
     if escc_msg is None:
       return []
-    escc.update_scc12(scc12_values, escc_msg)
+    if CP.carFingerprint == CAR.HYUNDAI_SONATA_HYBRID:
+      # The radar owns FCA11. Never repeat cached emergency requests in SCC12.
+      scc12_values["AEB_Status"] = 2
+    else:
+      escc.update_scc12(scc12_values, escc_msg)
   scc12_dat = packer.make_can_msg("SCC12", 0, scc12_values)[1]
   scc12_values["CR_VSM_ChkSum"] = 0x10 - sum(sum(divmod(i, 16)) for i in scc12_dat) % 0x10
 

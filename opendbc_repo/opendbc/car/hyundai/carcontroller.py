@@ -340,6 +340,9 @@ class CarController(CarControllerBase):
       stopping = self.ioniq6_accel_request.stopping
     if self.g90_longitudinal is not None:
       accel = self.g90_longitudinal.update(accel, CS.out.vEgo, actuators.longControlState, self.CP.openpilotLongitudinalControl)
+    if self.use_escc and CS.escc_fca11 is not None and (CS.out.stockAeb or (CS.escc_msg is not None and escc.braking(CS.escc_msg))):
+      # Match the reported actuator command to the braking clamp on the wire.
+      accel = min(accel, 0.0)
     set_speed_in_units = hud_control.setSpeed * (CV.MS_TO_KPH if CS.is_metric else CV.MS_TO_MPH)
 
     can_sends = []

@@ -462,6 +462,31 @@ class TestHyundaiLongitudinalSafetyCameraSCC(HyundaiLongitudinalBase, TestHyunda
     pass
 
 
+class TestHyundaiLongitudinalSafetyEsccHybrid(HyundaiLongitudinalBase, TestHyundaiSafety):
+  SAFETY_PARAM = 0x4086  # Sonata Hybrid with direct radar FCA11
+  TX_MSGS = [[0x340, 0], [0x4F1, 0], [0x485, 0], [0x420, 0], [0x421, 0], [0x50A, 0], [0x389, 0]]
+  FWD_BLACKLISTED_ADDRS = TestHyundaiLongitudinalSafety.FWD_BLACKLISTED_ADDRS
+  RELAY_MALFUNCTION_ADDRS = TestHyundaiLongitudinalSafety.RELAY_MALFUNCTION_ADDRS
+  DISABLED_ECU_UDS_MSG = (0x7D0, 0)
+  DISABLED_ECU_ACTUATION_MSG = (0x421, 0)
+
+  _user_gas_msg = TestHyundaiLegacySafetyHEV._user_gas_msg
+  test_no_aeb_scc12 = TestHyundaiLongitudinalSafety.test_no_aeb_scc12
+
+  def setUp(self):
+    super().setUp()
+    self.assertTrue(self._rx(libsafety_py.make_CANPacket(0x2AB, 0, bytes(8))))
+    self.assertTrue(self._rx(libsafety_py.make_CANPacket(0x38D, 0, bytes.fromhex("00004900e87ffe45"))))
+
+  def _accel_msg(self, accel, aeb_req=False, aeb_decel=0, aeb_stop_req=False):
+    values = {"aReqRaw": accel, "aReqValue": accel, "AEB_Status": 2, "AEB_CmdAct": int(aeb_req),
+              "AEB_StopReq": int(aeb_stop_req), "CR_VSM_DecCmd": aeb_decel}
+    return self.packer.make_can_msg_safety("SCC12", 0, values, fix_checksum=checksum)
+
+  def test_tester_present_allowed(self):
+    super().test_tester_present_allowed(ecu_disable=False)
+
+
 class TestHyundaiSafetyFCEVLong(TestHyundaiLongitudinalSafety, TestHyundaiSafetyFCEV):
   SAFETY_PARAM = HyundaiSafetyFlags.FCEV_GAS | HyundaiSafetyFlags.LONG
 

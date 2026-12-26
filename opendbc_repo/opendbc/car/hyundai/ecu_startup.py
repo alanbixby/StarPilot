@@ -21,6 +21,10 @@ class PreparedParams(TypedDict):
   alternativeExperience: int
 
 
+class DisableAborted(RuntimeError):
+  """A change in vehicle configuration invalidated the request. Do not retry."""
+
+
 class Outcome(Enum):
   PENDING = 'pending'
   STOCK_RESTART_PENDING = 'stock_restart_pending'
@@ -102,6 +106,8 @@ class HyundaiECUStartup:
             self.disable_response = 'unexpected_or_malformed_reply'
             return False
         return True
+      except DisableAborted:
+        raise
       except Exception:
         if self.disable_attempted:
           return False

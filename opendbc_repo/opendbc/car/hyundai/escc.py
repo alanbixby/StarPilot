@@ -1,57 +1,119 @@
-"""Enhanced SCC (ESCC) interceptor on classic-CAN radar-SCC cars.
+"""Classic radar ESCC, adapted from sunnypilot/opendbc d37d7157."""
 
-The interceptor sits between the front radar and the vehicle CAN. While the host
-transmits SCC11-SCC14 it blocks the radar's copies, so the radar stays online and
-its FCA11/FCA12 (stock FCW/AEB) keep reaching the vehicle. Each radar SCC11 is
-relayed to the host as ESCC (0x2AB). Wire protocol: sunnypilot/opendbc b4503632
-(DevTekVE).
+from opendbc.car import Bus, structs
+from opendbc.car.hyundai.values import CAR, DBC, HyundaiFlags, HyundaiSafetyFlags
 
-The host therefore never disables the radar or replaces its FCA11, FCA12 or
-FRT_RADAR11, and the radar's SCC11-SCC14 never reach the host.
-"""
-from opendbc.car.hyundai.values import CAR, HyundaiFlags, HyundaiSafetyFlags
-
-ESCC_ADDR = 0x2AB
-ESCC_LEN = 8
+ADDRESS = 0x2AB
+MARKER = int(HyundaiSafetyFlags.ESCC)
+# Only in the exact classic Sonata Hybrid ESCC words. Other hybrids relay SCC12.
+DIRECT_FCA = 0x4000
+MAX_AGE_NS = 60_000_000
 FCA11_ADDR = 0x38D
 FCA11_LEN = 8
 # The Sonata Hybrid's radar signs each FCA11 with CRC8 and counts CR_FCA_Alive 0-14 (route 228).
 FCA11_ALIVE_MOD = 15
 # A frame may follow up to two the host missed, so braking that starts across the gap still clamps at once.
 FCA11_MAX_ALIVE_STEP = 3
-# Ordinary classic radar-SCC cars verified with an interceptor. Others need their own vehicle evidence.
-ESCC_CARS = frozenset({CAR.HYUNDAI_SONATA_HYBRID})
 
 
-def detected(fingerprint) -> bool:
-  # The radar's own FCA11 must reach the car side: it is the only stock AEB source left.
-  return fingerprint.get(0, {}).get(ESCC_ADDR) == ESCC_LEN and fingerprint.get(0, {}).get(FCA11_ADDR) == FCA11_LEN
+def eligible(cp):
+  from opendbc.car.hyundai.classic_long_aol import CLASSIC_LONG_IDS, qualified
+  from opendbc.car.hyundai.classic_scc_aol import qualified as stock
+  if cp is None or cp.brand != "hyundai" or not cp.alphaLongitudinalAvailable:
+    return False
+  if cp.carFingerprint == CAR.HYUNDAI_NEXO_1ST_GEN:
+    # Nexo has a separate hydrogen accelerator input. Its existing LONG profile has no AOL marker.
+    if not cp.openpilotLongitudinalControl:
+      return stock(cp)
+    return (not cp.pcmCruise and not cp.passive and not cp.dashcamOnly and not cp.notCar and cp.alternativeExperience == 0 and
+            cp.flags & HyundaiFlags.FCEV and not cp.flags & ~(HyundaiFlags.FCEV | HyundaiFlags.HAS_LDA_BUTTON |
+                                                           HyundaiFlags.USE_FCA | HyundaiFlags.SEND_LFA).value and
+            len(cp.safetyConfigs) == 1 and cp.safetyConfigs[0].safetyModel == structs.CarParams.SafetyModel.hyundai and
+            cp.safetyConfigs[0].safetyParam in (0x104, 0x104 | MARKER))
+  return (cp.carFingerprint in CLASSIC_LONG_IDS and DBC[cp.carFingerprint][Bus.pt] == "hyundai_can_generated" and
+          (qualified(cp) or stock(cp)))
 
 
-def incomplete(candidate, fingerprint) -> bool:
-  # An interceptor is relaying, but the rest of the evidence is missing. Ordinary LONG would
-  # disable the radar behind it and its stock AEB, so the car keeps factory cruise instead.
-  return candidate in ESCC_CARS and ESCC_ADDR in fingerprint.get(0, {}) and not detected(fingerprint)
+def selected(cp):
+  return bool(getattr(cp, "openpilotLongitudinalControl", False) and len(getattr(cp, "safetyConfigs", ())) == 1 and
+              cp.safetyConfigs[0].safetyParam & MARKER and eligible(cp))
 
 
-def eligible(cp) -> bool:
-  # ESCC replaces the ordinary classic LONG radar disable. FCA11 cars only:
-  # SCC12-AEB cars would lose stock AEB with the radar's SCC12 blocked.
-  return bool(cp.carFingerprint in ESCC_CARS and cp.openpilotLongitudinalControl and int(cp.flags) & int(HyundaiFlags.USE_FCA))
+def missed(cp):
+  # A late interceptor on the Sonata would lose its radar to the ordinary LONG disable.
+  return cp.carFingerprint == CAR.HYUNDAI_SONATA_HYBRID and cp.openpilotLongitudinalControl and not selected(cp)
 
 
-def enabled(cp) -> bool:
-  # Reads only fields that capnp CarParams readers share with the structs, and only the identity on other cars.
-  return bool(eligible(cp) and len(cp.safetyConfigs) == 1 and int(cp.safetyConfigs[0].safetyParam) & int(HyundaiSafetyFlags.ESCC))
+def relaying(frames):
+  return any(addr == ADDRESS and src == 0 for addr, _, src in frames)
 
 
-def missed(cp) -> bool:
-  # Ordinary LONG on an ESCC car. An interceptor that only starts relaying after fingerprinting would lose its radar to the disable.
-  return bool(cp.carFingerprint in ESCC_CARS and cp.openpilotLongitudinalControl and not enabled(cp))
+def prepare(cp, fingerprints):
+  # Alpha Long is the only opt-in. The module identifies itself on the powertrain bus.
+  if not cp.openpilotLongitudinalControl or not eligible(cp):
+    return cp
+  bus = fingerprints.get(0, {}) if isinstance(fingerprints, dict) else {}
+  # The Sonata interceptor forwards stock SCC until the first host SCC. Require direct FCA11
+  # and let Panda check that the stock sender actually goes quiet during the relay transition.
+  direct = cp.carFingerprint == CAR.HYUNDAI_SONATA_HYBRID
+  scc = (0x420, 0x421, 0x389, 0x50A)
+  if direct:
+    ready = bus.get(FCA11_ADDR) == FCA11_LEN and cp.flags & HyundaiFlags.USE_FCA and all(bus.get(addr, 8) == 8 for addr in scc)
+  else:
+    ready = not any(addr in bus for addr in scc)
+  if ready and bus.get(ADDRESS) == 8:
+    if direct:
+      cp.safetyConfigs[0].safetyParam |= DIRECT_FCA
+    cp.safetyConfigs[0].safetyParam |= MARKER
+    cp.radarUnavailable = False
+  elif isinstance(fingerprints, dict) and any(ADDRESS in messages for messages in fingerprints.values()):
+    from opendbc.car.hyundai.ecu_startup import stock_copy
+    stock = stock_copy(cp)
+    stock.safetyConfigs[0].safetyParam &= ~(MARKER | DIRECT_FCA)
+    return stock
+  return cp
 
 
-def relaying(frames) -> bool:
-  return any(addr == ESCC_ADDR and src == 0 for addr, _, src in frames)
+def sample(parser):
+  ts = parser.ts_nanos["ESCC"]["AEB_CmdAct"]
+  if ts and 0 <= parser._last_update_nanos - ts <= MAX_AGE_NS:
+    return parser.vl["ESCC"]
+  return None
+
+
+def braking(msg):
+  return bool(msg["AEB_CmdAct"] or msg["CF_VSM_DecCmdAct_SCC12"] or msg["CR_VSM_DecCmd_SCC12"] or
+              msg["FCA_CmdAct"] or msg["CF_VSM_DecCmdAct_FCA11"] or msg["CR_VSM_DecCmd_FCA11"])
+
+
+def update_scc12(values, msg):
+  values.update(AEB_CmdAct=msg["AEB_CmdAct"], CF_VSM_Warn=msg["CF_VSM_Warn_SCC12"],
+                CF_VSM_DecCmdAct=msg["CF_VSM_DecCmdAct_SCC12"], CR_VSM_DecCmd=msg["CR_VSM_DecCmd_SCC12"],
+                AEB_Status=2)
+  if braking(msg):
+    for key in ("aReqRaw", "aReqValue"):
+      values[key] = min(values[key], 0.)
+
+
+def update_lead(radar, packets):
+  updated = radar.rcp.update(packets)
+  msg = sample(radar.rcp)
+  if ADDRESS not in updated and msg is not None:
+    return None
+  ret = structs.RadarData()
+  if msg is None or not msg["ACC_ObjStatus"] or not 0 < msg["ACC_ObjDist"] < 204.6:
+    radar.pts.clear()
+    ret.errors.canError = msg is None
+  else:
+    if 0 not in radar.pts:
+      radar.pts[0] = structs.RadarData.RadarPoint(trackId=radar.track_id)
+      radar.track_id += 1
+    point = radar.pts[0]
+    point.dRel = msg["ACC_ObjDist"]
+    point.vRel = msg["ACC_ObjRelSpd"]
+    point.yRel = msg["ACC_ObjLatPos"]
+  ret.points = list(radar.pts.values())
+  return ret
 
 
 class Fca11Admission:

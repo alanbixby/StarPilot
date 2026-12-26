@@ -18,7 +18,7 @@ def left_panel_region(image):
     return None
   left, right = int(width * .35), int(width * .45)
   top, bottom = int(height * .15), int(height * .70)
-  hsv = cv2.cvtColor(image[top:bottom, left:right], cv2.COLOR_BGR2HSV)
+  hsv = None
   gray = cv2.cvtColor(image[top:bottom, left:right], cv2.COLOR_BGR2GRAY)
   edges = cv2.morphologyEx(cv2.Canny(gray, 20, 60), cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
   contours, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
@@ -33,11 +33,15 @@ def left_panel_region(image):
     quad = cv2.approxPolyDP(contour, .02 * cv2.arcLength(contour, True), True)
     if not 4 <= len(quad) <= 6 or not cv2.isContourConvex(quad):
       continue
+    if hsv is None:
+      hsv = cv2.cvtColor(image[top:bottom, left:right], cv2.COLOR_BGR2HSV)
     patch = hsv[y:y + h, x:x + w]
-    dark = (patch[:, :, 2] <= model.REGULATORY_DARK_VALUE_MAX) & (patch[:, :, 1] <= model.REGULATORY_DARK_SAT_MAX)
-    if (float(dark.mean()) < model.REGULATORY_MIN_DARK_RATIO or
-        float((patch[:, :, 1] <= model.REGULATORY_DARK_SAT_MAX).mean()) < .6 or
-        float(np.percentile(patch[:, :, 2], 90) - np.percentile(patch[:, :, 2], 10)) < 15):
+    low_saturation = patch[:, :, 1] <= model.REGULATORY_DARK_SAT_MAX
+    dark = (patch[:, :, 2] <= model.REGULATORY_DARK_VALUE_MAX) & low_saturation
+    if float(dark.mean()) < model.REGULATORY_MIN_DARK_RATIO or float(low_saturation.mean()) < .6:
+      continue
+    low, high = np.percentile(patch[:, :, 2], (10, 90))
+    if high - low < 15:
       continue
     side = min(256, int(width * .45), height)
     cx, cy = left + x + w // 2, top + y + h // 2
@@ -98,7 +102,8 @@ class TrafficSignModelCore(model.VisionModelCore):
   _speed_face_filter: SpeedFaceVerifier | None = None
   _stop_face_filter: StopFaceVerifier | None = None
 
-  def __init__(self, *, is_metric: bool, speed_enabled: bool = True):
+  def __init__(self, *, is_metric: bool, speed_enabled: bool = True, left_hand_traffic: bool = False):
+    self.left_hand_traffic = left_hand_traffic  # also search the mirrored left window (see model.mirrored_bounds)
     self._tiny_candidate = None
     self._tiny_recovery = False
     self.stop_detections: tuple[StopDetection, ...] = ()
@@ -106,9 +111,12 @@ class TrafficSignModelCore(model.VisionModelCore):
     self._speed_face_filter = None
     self._stop_face_filter = None
     super().__init__(is_metric=is_metric, load_classifier=speed_enabled)
-    identity = SpeedFaceVerifier(self._verified_model_path(MODEL_FILE, MODEL_SHA256))
+    identity = self._load_identity()
     self._stop_face_filter = StopFaceVerifier(identity.net)
     self._speed_face_filter = identity if speed_enabled else None
+
+  def _load_identity(self) -> SpeedFaceVerifier:
+    return SpeedFaceVerifier(self._verified_model_path(MODEL_FILE, MODEL_SHA256))
 
   def set_speed_enabled(self, enabled):
     if enabled == self.speed_enabled:

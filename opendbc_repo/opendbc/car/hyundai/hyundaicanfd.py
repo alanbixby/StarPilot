@@ -232,13 +232,14 @@ def create_acc_cancel(packer, CP, CAN, cruise_info_copy):
 CLUSTER_CONTROL_MASK = bytes.fromhex("ffffff80008001000000000000000000")
 
 
-def create_lfahda_cluster(packer, CAN, enabled, *, lfa_icon=None, stock_cluster=None, owned_lfa_status=False, legacy_lane_display=False):
+def create_lfahda_cluster(packer, CAN, enabled, *, lfa_icon=None, stock_cluster=None, owned_lfa_status=False, legacy_lane_display=False,
+                           icons_only=False):
   values = {
-    "HDA_ICON": 1 if enabled else 0,
+    "HDA_ICON": int(enabled),
     "LFA_ICON": (2 if enabled else 0) if lfa_icon is None else lfa_icon,
   }
   message = packer.make_can_msg("LFAHDA_CLUSTER", CAN.ECAN, values)
-  if stock_cluster is not None:
+  if stock_cluster is not None and not icons_only:
     data = bytearray((old & ~owned) | (new & owned)
                      for old, new, owned in zip(stock_cluster, message[1], CLUSTER_CONTROL_MASK, strict=True))
     popup = stock_cluster[4] & 7
@@ -251,7 +252,7 @@ def create_lfahda_cluster(packer, CAN, enabled, *, lfa_icon=None, stock_cluster=
 
 def create_acc_control(packer, CAN, enabled, accel_last, accel, stopping, gas_override, set_speed, hud_control,
                        *, direct_accel=False, main_mode_acc=1, jerk_upper=3.0, jerk_lower=None, raw_accel=None,
-                       lead_distance=None, lead_rel_speed=None, lead_visible=None):
+                       lead_distance=None, lead_rel_speed=None, lead_visible=None, camera_scc=False):
   jerk = 5
   jn = jerk / 50
   if not enabled or gas_override:
@@ -288,6 +289,8 @@ def create_acc_control(packer, CAN, enabled, accel_last, accel, stopping, gas_ov
     "DISTANCE_SETTING": hud_control.leadDistanceBars,
   }
 
+  if camera_scc:
+    values["ZEROS_6"] = 0x100
   if lead_distance is not None or lead_rel_speed is not None or lead_visible is not None:
     values["ACC_ObjRelSpd"] = object_relative
   return packer.make_can_msg("SCC_CONTROL", CAN.ECAN, values)

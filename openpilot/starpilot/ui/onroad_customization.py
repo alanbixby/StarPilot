@@ -172,7 +172,7 @@ def camera_widgets(profile):
   return CAMERA_WIDGETS[:1] if str(profile) == "compact" else CAMERA_WIDGETS
 
 
-for _profile, (_width, _height, _margin) in {"large": (600, 600, 24), "compact": (476, 240, 0)}.items():
+for _profile, (_width, _height, _margin) in {"large": (600, 600, 24), "compact": (536, 240, 0)}.items():
   _bounds = PROFILES[_profile]["bounds"]
   for _side, _key in zip(("left", "right"), camera_widgets(_profile), strict=False):
     _x = _bounds["x"] + (_margin if _side == "left" else _bounds["width"] - _margin - _width)
@@ -180,8 +180,10 @@ for _profile, (_width, _height, _margin) in {"large": (600, 600, 24), "compact":
     PROFILES[_profile]["widgets"][_key] = {
       **_widget((f"Adj Spot Camera {_side.title()}" if _profile == "large" else "Adj Spot Camera"), "pip_camera", _width, _height, _x, _y), "layer": "underlay"}
 
+PROFILES["compact"]["widgets"]["pip_left"]["bounds"] = {"x": 0, "y": 0, "width": 536, "height": 240}
+
 MODE_WIDGET = "driving_mode_descriptions"
-for _profile, _geometry in {"large": (580, 68, 640, 344), "compact": (168, 44, 154, 0)}.items():
+for _profile, _geometry in {"large": (580, 68, 640, 74), "compact": (168, 44, 154, 6)}.items():
   _mode_widget = _widget("Driving Mode Descriptions", MODE_WIDGET, *_geometry)
   _mode_widget["default"]["enabled"] = False
   PROFILES[_profile]["widgets"][MODE_WIDGET] = _mode_widget
@@ -193,6 +195,10 @@ for _profile, _geometry in {"large": (300, 72, 780, 430), "compact": (118, 20, 3
   _clock_widget = _widget("Clock", CLOCK_WIDGET, *_geometry)
   _clock_widget["default"]["enabled"] = False
   PROFILES[_profile]["widgets"][CLOCK_WIDGET] = _clock_widget
+
+NOTIFICATION_WIDGET = "phone_notification"
+NOTIFICATION_WIDTH = 640
+PROFILES["large"]["widgets"][NOTIFICATION_WIDGET] = _widget("Phone notification", NOTIFICATION_WIDGET, NOTIFICATION_WIDTH, 222, 610, 30)
 
 STOPPED_TIMER_WIDGET = "stopped_timer"
 for _profile, (_x, _y) in {"compact": (18, 48), "large": (600, 520)}.items():
@@ -320,7 +326,7 @@ for _profile, _geometry in {"large": (112, 70, 165, 294), "compact": (45, 28, 22
 ROAD_BASE_WIDTH = 1860
 SIDEBAR_EXTRA = 300
 ANCHOR_SHIFT = {"steering_wheel": 1.0, "pip_right": 1.0, NAV_CARD_WIDGET: 1.0, NAV_MAP_WIDGET: 1.0,
-                "current_speed": .5, "torque_bar": .5, MODE_WIDGET: .5, CLOCK_WIDGET: .5, WEATHER_WIDGET: .5}
+                "current_speed": .5, "torque_bar": .5, NOTIFICATION_WIDGET: .5, MODE_WIDGET: .5, CLOCK_WIDGET: .5, WEATHER_WIDGET: .5}
 for _key, _widget_data in PROFILES["large"]["widgets"].items():
   if _key in ANCHOR_SHIFT:
     _widget_data["anchorShift"] = ANCHOR_SHIFT[_key]
@@ -328,7 +334,7 @@ for _key, _widget_data in PROFILES["large"]["widgets"].items():
   _widget_data["bounds"] = {**_base, "x": _base["x"] - ANCHOR_SHIFT.get(_key, 0) * SIDEBAR_EXTRA, "width": _base["width"] + SIDEBAR_EXTRA}
   _widget_data["expandable"] = True
 # Older documents retain every saved placement and gain this independent widget.
-OPTIONAL_WIDGETS = frozenset({WEATHER_WIDGET, MODE_WIDGET, CLOCK_WIDGET, STOPPED_TIMER_WIDGET, CEM_GAUGE_WIDGET,
+OPTIONAL_WIDGETS = frozenset({NOTIFICATION_WIDGET, WEATHER_WIDGET, MODE_WIDGET, CLOCK_WIDGET, STOPPED_TIMER_WIDGET, CEM_GAUGE_WIDGET,
                               NAV_CARD_WIDGET, NAV_CHIP_WIDGET, NAV_MAP_WIDGET, JETLINK_WIDGET, SIGNAL_WIDGET, UNIDEN_WIDGET, "rear_fog"})
 
 # The torque arc grows when the developer sidebar closes; protect both road widths.
@@ -394,7 +400,7 @@ def _fit_legacy_signal(placement: dict, bounds: Bounds) -> None:
 DEFAULT_WIDGET_ORDER = {
   "large": (NAV_MAP_WIDGET, "cruise_limits", CEM_GAUGE_WIDGET, "current_speed",
             "steering_wheel", "torque_bar", "following_distance", "driver_monitor", MODE_WIDGET, CLOCK_WIDGET, WEATHER_WIDGET,
-            STOPPED_TIMER_WIDGET, NAV_CARD_WIDGET, JETLINK_WIDGET, SIGNAL_WIDGET, UNIDEN_WIDGET, "rear_fog", "pip_left", "pip_right"),
+            STOPPED_TIMER_WIDGET, NAV_CARD_WIDGET, JETLINK_WIDGET, SIGNAL_WIDGET, UNIDEN_WIDGET, "rear_fog", "pip_left", "pip_right", NOTIFICATION_WIDGET),
   "compact": ("speed_limit", "max_speed", "steering_wheel", "torque_bar",
               "driver_monitor", *RAIL_WIDGETS, MODE_WIDGET, CLOCK_WIDGET, WEATHER_WIDGET,
               STOPPED_TIMER_WIDGET, NAV_CARD_WIDGET, NAV_CHIP_WIDGET, "rear_fog", "pip_left"),
@@ -468,7 +474,7 @@ def customization_metadata():
 
 
 def default_document():
-  return {"version": 21, "clock24Hour": False, "reduceMotion": False, "palette": dict(PALETTE), "roadColors": {profile: {} for profile in PROFILES},
+  return {"version": 23, "clock24Hour": False, "reduceMotion": False, "palette": dict(PALETTE), "roadColors": {profile: {} for profile in PROFILES},
           "widgetColors": {profile: {} for profile in PROFILES}, "layouts": {
     profile: {key: {**widget["default"], **({"size": WIDGET_SIZES[key][profile][1]} if key in WIDGET_SIZES else {})}
               for key, widget in data["widgets"].items()}
@@ -575,7 +581,7 @@ def migrate_confirmation_layout(layout, profile, widgets, bounds, *, extra_heigh
 
 
 def validate_document(value):
-  if type(value) is not dict or type(value.get("version")) is not int or value["version"] not in range(1, 22):
+  if type(value) is not dict or type(value.get("version")) is not int or value["version"] not in range(1, 24):
     raise ValueError("Invalid customization version")
   if value["version"] < 16:
     # Version 16 folded the separate speed limit actions widget into the speed limit sign.
@@ -642,6 +648,11 @@ def validate_document(value):
     fields.add('reduceMotion')
     if type(value['reduceMotion']) is not bool:
       raise ValueError('Invalid motion preference')
+  for key in ('reduceBorderAnimations', 'disableBorderAnimations'):
+    if key in value:
+      fields.add(key)
+      if type(value[key]) is not bool:
+        raise ValueError('Invalid border animation preference')
   if 'autoHideWidgetBar' in value:
     fields.add('autoHideWidgetBar')
     if type(value['autoHideWidgetBar']) is not bool:
@@ -658,6 +669,10 @@ def validate_document(value):
     fields.add('blindSpotLaneShading')
     if type(value['blindSpotLaneShading']) is not bool:
       raise ValueError('Invalid blind-spot lane shading preference')
+  if 'pipHighlight' in value:
+    fields.add('pipHighlight')
+    if type(value['pipHighlight']) is not bool:
+      raise ValueError('Invalid camera highlight preference')
   if 'mapNorthUp' in value:
     fields.add('mapNorthUp')
     if type(value['mapNorthUp']) is not bool:
@@ -883,6 +898,11 @@ def validate_document(value):
       result["layouts"][profile][key] = {**placement, **({"size": size} if key in WIDGET_SIZES else {})}
       if old_gauge:
         result["layouts"][profile][key].update(x=placement["x"] + CEM_GAUGE_INSET[0], y=placement["y"] + CEM_GAUGE_INSET[1])
+    if value['version'] < 23:
+      description = result['layouts'][profile][MODE_WIDGET]
+      old_position = (640, 344) if profile == 'large' else (154, 0)
+      if (description['x'], description['y']) == old_position:
+        description['y'] = data['widgets'][MODE_WIDGET]['default']['y']
     if value['version'] < 11:
       for key, old in old_defaults[profile].items():
         saved = result['layouts'][profile][key]
@@ -918,8 +938,13 @@ def validate_document(value):
     result['blindSpotLaneShading'] = True
   if value.get('mapNorthUp') is True:
     result['mapNorthUp'] = True
+  for key in ('reduceBorderAnimations', 'disableBorderAnimations'):
+    if value.get(key) is True:
+      result[key] = True
   if value.get('autoHideWidgetBar') is False:
     result['autoHideWidgetBar'] = False
+  if value.get('pipHighlight') is True:
+    result['pipHighlight'] = True
   if value.get('navAutoHide') is True:
     result['navAutoHide'] = True
   if value.get('navPopout') == 'pill':
@@ -988,14 +1013,15 @@ def validate_document(value):
     speed = result['layouts']['large']['current_speed']
     if not result.get('centerSpeedDisplay') and (speed['x'], speed['y']) == (640, 30):
       speed.update(x=HORIZON_SPEED_X, y=HORIZON_SPEED_Y)
+  if value['version'] < 22:
+    # Operation Redshift: recenter only the compact torque bar once, including saved offsets.
     compact = result['layouts']['compact']
-    torque = compact['torque_bar']
     widgets = PROFILES['compact']['widgets']
     default = widgets['torque_bar']['default']
-    if (torque['x'], torque['y']) == (116, 161):
-      updated = {**compact, 'torque_bar': {**torque, 'x': default['x']}}
-      if confirmation_layout_valid(updated, 'compact', widgets, PROFILES['compact']['bounds']):
-        result['layouts']['compact'] = updated
+    torque = {**compact['torque_bar'], 'x': default['x'], 'y': default['y']}
+    updated = {**compact, 'torque_bar': torque}
+    if confirmation_layout_valid(updated, 'compact', widgets, PROFILES['compact']['bounds']):
+      result['layouts']['compact'] = updated
   if len(json.dumps(result, separators=(",", ":")).encode()) > MAX_BYTES:
     raise ValueError("Customization too large")
   return result

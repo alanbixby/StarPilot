@@ -14,9 +14,9 @@ CARS = CLASSIC_LONG_IDS - {CAR.GENESIS_G90}
 
 
 def required(cp):
-  from opendbc.car.hyundai.escc import enabled as escc_enabled
+  from opendbc.car.hyundai.escc import selected
   # The ESCC interceptor keeps the radar online; no radar disable is sent.
-  return cp.carFingerprint in CARS and cp.openpilotLongitudinalControl and not escc_enabled(cp)
+  return cp.carFingerprint in CARS and cp.openpilotLongitudinalControl and not selected(cp)
 
 
 class OrdinaryClassicStartup(G90Startup):
@@ -67,11 +67,6 @@ class OrdinaryClassicStartup(G90Startup):
       ):
         return False
     return True
-
-  def before_control(self, **context):
-    self.check()
-    return self.outcome is not Outcome.PENDING and (self.outcome is not Outcome.SENT_UNCONFIRMED or
-      (context['configured'] and context['sources_current'] and context['control_current']))
 
   def finalize_aol_configuration(self, ci):
     if self.published or self.closed or ci is not self.ci or not self.ready:

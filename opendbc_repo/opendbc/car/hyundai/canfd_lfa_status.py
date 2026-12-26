@@ -1,6 +1,7 @@
 import time
 
 from opendbc.car import structs
+from opendbc.car.hyundai.canfd_stock_aol import SPORTAGE_STANDBY_AOL_WORD
 from opendbc.car.hyundai.hyundaicanfd import hkg_can_fd_checksum
 from opendbc.car.hyundai.values import CAR, HyundaiFlags
 
@@ -16,7 +17,7 @@ def sportage_hybrid_handoff_profile(cp):
           cp.flags == (HyundaiFlags.CANFD | HyundaiFlags.HYBRID | HyundaiFlags.CANFD_CAMERA_SCC | HyundaiFlags.CANFD_ALT_BUTTONS) and
           len(cp.safetyConfigs) == 1 and cp.safetyConfigs[0].safetyModel == structs.CarParams.SafetyModel.hyundaiCanfd and
           (cp.pcmCruise, cp.openpilotLongitudinalControl, cp.alternativeExperience, cp.safetyConfigs[0].safetyParam) in
-          ((True, False, 0, 0x82A), (False, True, 32, 0x82E)))
+          ((True, False, 0, 0x82A), (False, True, 32, 0x82E), (False, True, 32, SPORTAGE_STANDBY_AOL_WORD)))
 
 
 def preserves_stock_lfa(cp):
@@ -54,7 +55,9 @@ class CANFDLfaStatus:
   LENGTH = 16
   MAX_AGE_NS = MAX_AGE_NS
 
-  def __init__(self, bus, *, eps_response_margin_ns=0, track_camera_release=False, sportage_hybrid_handoff=False):
+  def __init__(self, bus, *, eps_response_margin_ns=0, track_camera_release=False, sportage_hybrid_handoff=False, ev6_stock=False):
+    self.ev6_stock = ev6_stock
+    self.ev6_request_ns = self.ev6_release_ns = 0
     self.bus = bus
     self.eps_response_margin_ns = eps_response_margin_ns
     self.track_camera_release = track_camera_release
@@ -263,11 +266,28 @@ class CANFDLfaStatus:
     body = self.current(now_ns)
     eps_fresh = 0 < self.eps_observed_ns <= now_ns and now_ns - self.eps_observed_ns <= MAX_AGE_NS
     if not healthy or body is None or not self.camera_integrity or not eps_fresh or not self.eps_healthy:
+      self.ev6_request_ns = self.ev6_release_ns = 0
       self.request_since_ns = self.display_fault_since_ns = self.display_last_active_ns = 0
       self.sportage_transition_ns = self.sportage_host_active_ns = self.sportage_fault_ns = 0
       self.sportage_recovered_warning = None
       self.sportage_retry_ns = 0
       return False
+    if self.ev6_stock:
+      # A lane change can release camera steering long after EPS activation.
+      # Require a continuous handoff from a healthy request to neutral torque.
+      if not active or not self.eps_active:
+        self.ev6_request_ns = self.ev6_release_ns = 0
+      elif self._healthy_display(body) and body[6] & 0xf0 == 0x10:
+        self.ev6_request_ns, self.ev6_release_ns = self.observed_ns, 0
+      elif self._healthy_display(body) and body[5:7] == b'\x00\x08':
+        if 0 < self.ev6_request_ns < self.observed_ns <= self.ev6_request_ns + MAX_AGE_NS:
+          self.ev6_release_ns = self.observed_ns
+        self.ev6_request_ns = 0
+      elif self.ev6_release_ns and self._ownership_warning(body) and body[5:8] == b'\x01\x08\xf0':
+        if 120_000_000 <= self.camera_fault_since_ns - self.ev6_release_ns <= OWNERSHIP_RESPONSE_NS:
+          return True
+      else:
+        self.ev6_request_ns = self.ev6_release_ns = 0
     if self.sportage_hybrid_handoff:
       if active and self.eps_active:
         self.sportage_host_active_ns = self.eps_observed_ns

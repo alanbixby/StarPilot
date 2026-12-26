@@ -131,6 +131,7 @@ def test_visual_warning_close_failure_still_drops_source():
 
 
 def test_native_pip_passes_only_qualified_visual_sides_without_replacing_oem_bsm():
+  from opendbc.car.structs import car as car_schema
   from openpilot.starpilot.ui import runtime_app
   from openpilot.starpilot.ui.presentation import Profile
   shell = runtime_app.StarShellSession.__new__(runtime_app.StarShellSession)
@@ -148,7 +149,7 @@ def test_native_pip_passes_only_qualified_visual_sides_without_replacing_oem_bsm
   vasm = SimpleNamespace(readable=True, valid=True, preferences=SimpleNamespace(enabled=True),
                          fingerprint="b" * 64)
   car = SimpleNamespace(leftBlinker=False, rightBlinker=False, leftBlindspot=False, rightBlindspot=True,
-                        canValid=True, gearShifter=runtime_app.car_schema.CarState.GearShifter.drive)
+                        canValid=True, gearShifter=car_schema.CarState.GearShifter.manumatic)
   state = SimpleNamespace(customization=default_document(), alert=SimpleNamespace(size=None), viewport_width=2160)
   with patch.object(runtime_app, "ui_state", SimpleNamespace(params=object(), sm=object(), started_frame=0)), \
        patch.object(runtime_app, "read_pip", return_value=saved), \
@@ -191,8 +192,8 @@ def test_native_pip_passes_only_qualified_visual_sides_without_replacing_oem_bsm
     assert shell.pip_renderer.render.call_args.args[2].right_blindspot
     shell.pip_warning.close.assert_not_called()
     shell.pip_renderer.deactivate.assert_not_called()
-  for valid, gear in ((False, runtime_app.car_schema.CarState.GearShifter.drive),
-                      (True, runtime_app.car_schema.CarState.GearShifter.park)):
+  for valid, gear in ((False, car_schema.CarState.GearShifter.manumatic),
+                      (True, car_schema.CarState.GearShifter.park)):
     car.canValid, car.gearShifter = valid, gear
     with patch.object(runtime_app, "ui_state", SimpleNamespace(params=object(), sm=object(), started_frame=0)), \
          patch.object(runtime_app, "display_message", return_value=car), \
@@ -263,6 +264,31 @@ def test_shaders_apply_white_balance_gain_on_both_sampling_paths():
     for source in (shader, _external_shader(shader)):
       assert "uniform vec3 uGain;" in source
       assert source.index("vec3 rgb =") < source.index("rgb * uGain")
+
+
+def test_bubble_shader_scales_glass_highlight_by_uniform():
+  for source in (PIP_FRAGMENT_SHADER, _external_shader(PIP_FRAGMENT_SHADER)):
+    assert "uniform float uHighlight;" in source
+    assert "BUBBLE_HIGHLIGHT * uHighlight" in source
+  assert "uHighlight" not in PIP_CURVED_FRAGMENT_SHADER
+
+
+def test_software_pip_highlight_off_removes_only_bubble_glare():
+  import numpy as np
+  frame = _nv12(64, 64, 128, 128, 128)
+  for native in (True, False):
+    with patch.object(pip_render, "shade_pip", pip_render.shade_pip if native else None):
+      lit = pip_render._software_pip(frame, 40, 40, "bubble", 0, 0, 64, False, (1, 1, 1), 1.0, True)
+      plain = pip_render._software_pip(frame, 40, 40, "bubble", 0, 0, 64, False, (1, 1, 1), 1.0, False)
+      curved = [pip_render._software_pip(frame, 60, 40, "curved", 0, 0, 64, False, (1, 1, 1), 1.0, glare) for glare in (True, False)]
+      default = pip_render._software_pip(frame, 40, 40, "bubble", 0, 0, 64, False, (1, 1, 1), 1.0)
+    if native and pip_render.shade_pip is None:
+      continue
+    spot = (round(40 * .36), round(40 * .33))
+    assert int(lit[spot[1], spot[0], 0]) - int(plain[spot[1], spot[0], 0]) > 15
+    np.testing.assert_array_equal(lit[:, :, 3], plain[:, :, 3])
+    np.testing.assert_array_equal(curved[0], curved[1])
+    np.testing.assert_array_equal(default, plain)
 
 
 def _nv12(width, height, y_value, u_value, v_value):
@@ -840,7 +866,7 @@ def test_c4_shell_passes_full_panel_placements_and_saved_triggers():
   state = SimpleNamespace(customization=document)
   shell._render_pip(pip_render.rl.Rectangle(0, 0, 476, 240), state)
   options = shell.pip_renderer.render.call_args.kwargs
-  assert options["placements"] == {"left": Rect(0, 0, 476, 240), "right": Rect(0, 0, 476, 240)}
+  assert options["placements"] == {"left": Rect(0, 0, 536, 240), "right": Rect(0, 0, 536, 240)}
   assert options["on_blinker"] is False and options["on_bsm"] is True and options["invert"] is True
   submit, draw = Mock(), Mock()
   shell._render_pip(pip_render.rl.Rectangle(0, 0, 476, 240), state, submit=submit)
@@ -849,3 +875,93 @@ def test_c4_shell_passes_full_panel_placements_and_saved_triggers():
   document["layouts"]["compact"]["pip_left"]["enabled"] = False
   shell._render_pip(pip_render.rl.Rectangle(0, 0, 476, 240), state)
   assert shell.pip_renderer.render.call_args.kwargs["placements"] == {}
+
+
+def test_software_pip_native_matches_reference():
+  import numpy as np
+  from unittest import SkipTest
+  if pip_render.shade_pip is None:
+    raise SkipTest("Native PiP shading unavailable on this host")
+  frame = SimpleNamespace(width=128, height=96, stride=144, uv_offset=144*100,
+                          data=np.random.default_rng(42).bytes(144*148))
+  for shape, width, invert in (("curved", 119, True), ("bubble", 60, False)):
+    args = (frame, width, 60, shape, 5, 7, 80, invert, (.6, 1.1, 1.6), .75)
+    native = pip_render._software_pip(*args)
+    with patch.object(pip_render, "shade_pip", None):
+      reference = pip_render._software_pip(*args)
+    np.testing.assert_array_equal(native[:, :, 3], reference[:, :, 3])
+    np.testing.assert_allclose(native, reference, atol=1, rtol=0)
+
+
+def test_compact_camera_only_covers_road_with_a_complete_frame(monkeypatch):
+  stream = Mock(generation=1)
+  frame = SimpleNamespace(width=128, height=96, stride=144, uv_offset=144*100, frame_id=1, data=bytes([128])*144*148)
+  stream.poll.return_value = frame
+  renderer = PiPRenderer("curved", stream, frame_availability=Mock())
+  renderer._white_balance_switch = Mock()
+  renderer._white_balance_switch.enabled.return_value = False
+  mask = Mask.parse({"width": 128, "height": 96, "center_left": [32, 48], "center_right": [96, 48], "crop_size": 60})
+  cpu = Mock(software=True)
+  monkeypatch.setattr(pip_render.rl, "cpu", cpu, raising=False)
+  monkeypatch.setattr(renderer, "_draw_outline", Mock())
+  panel = pip_render.rl.Rectangle(0, 0, 536, 240)
+  pending = {}
+  def prepare(signals):
+    pending.clear()
+    return renderer.render(panel, mask, signals, enabled=True, on_blinker=True, on_bsm=True, invert=True,
+                           submit=pending.__setitem__)
+
+  with patch.object(pip_render, "_software_pip", wraps=pip_render._software_pip) as convert:
+    assert prepare(Signals(True, True, False, False, False)) == "rendered"
+    cpu.blit.assert_not_called()
+    pending["pip_left"]()
+    pixels = cpu.blit.call_args.args[0]
+    assert pixels.shape == (240, 536, 4) and (pixels[:, :, 3] == 255).all()
+    assert pixels[120, 510, 0] > 0
+    assert prepare(Signals(True, False, False, False, False, vasm_left=True)) == "rendered"
+    pending["pip_left"]()
+    assert renderer._draw_outline.call_args.args[-1] is True
+    assert convert.call_count == 1
+    frame.frame_id += 1
+    frame.data = frame.data[:100]
+    assert prepare(Signals(True, False, False, False, True)) == "no_frame"
+    assert not pending
+    assert prepare(Signals(True, False, False, False, False)) == "inactive"
+    assert not pending
+
+
+def test_c4_camera_sampling_matches_scalar_and_rejects_invalid_taps():
+  import numpy as np
+  if pip_render.sample_camera is None:
+    raise unittest.SkipTest("Native camera sampling unavailable on this host")
+  frame = SimpleNamespace(width=128, height=96, stride=144, uv_offset=144*100,
+                          data=np.random.default_rng(96).bytes(144*148))
+  for width, invert in ((536, True), (536, False), (119, True)):
+    args = (frame, width, 240, "curved", 0, 0, 96, invert, (.6, 1.1, 1.6), .75)
+    native = pip_render._software_pip(*args)
+    with patch.object(pip_render, "sample_camera", None), patch.object(pip_render, "shade_pip", None):
+      reference = pip_render._software_pip(*args)
+    np.testing.assert_array_equal(native[:, :, 3], reference[:, :, 3])
+    np.testing.assert_allclose(native, reference, atol=1, rtol=0)
+
+  plane = np.zeros((4, 8), dtype=np.uint8)
+  for chroma in (True, False):
+    columns = 4 if chroma else 8
+    for index, invalid in enumerate((-1, -1, columns, 4)):
+      taps = pip_render._sampling_taps(np.ones((1, 4)), np.ones((3, 4)), columns, 4)
+      taps[index][0, 0] = invalid
+      with np.testing.assert_raises(ValueError):
+        pip_render.sample_camera(plane, *taps, chroma)
+
+
+def test_compact_camera_edges_match_rounded_panel():
+  import numpy as np
+  for w, h in ((536, 240), (119, 79), (79, 131)):
+    _, _, shade, _, rim, alpha = pip_render._pip_grid(w, h, "curved")
+    radius = pip_render.COMPACT_CORNER_FRACTION * min(w, h)
+    x = abs(np.arange(w) + .5 - w/2) - w/2 + radius
+    y = abs(np.arange(h)[:, None] + .5 - h/2) - h/2 + radius
+    distance = np.hypot(np.maximum(x, 0), np.maximum(y, 0)) + np.minimum(np.maximum(x, y), 0) - radius
+    np.testing.assert_allclose(shade, 1 - .14 * pip_render._smoothstep(-radius, 0, distance), atol=1e-5)
+    np.testing.assert_allclose(rim, .06 * pip_render._smoothstep(radius*.55, radius, radius-distance), atol=1e-5)
+    np.testing.assert_allclose(alpha, 1 - pip_render._smoothstep(-1, 1, distance), atol=1e-5)

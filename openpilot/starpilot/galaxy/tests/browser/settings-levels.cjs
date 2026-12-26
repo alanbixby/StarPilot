@@ -31,7 +31,7 @@ const web = path.resolve(__dirname, '../../web')
           ...(name === 'hub' ? { pageLevels: { aol: [], lane: [], torque: [], 'torque/developer': ['advanced'], lane_change: ['simple', 'advanced'], wheel: ['advanced'] } } : {}) } })
       }
       if (pathname === '/') return route.fulfill({ contentType: 'text/html', body: `<!doctype html><html><head>
-        <link rel="stylesheet" href="/css/galaxy.css"><link rel="stylesheet" href="/css/settings.css"></head>
+        <link rel="stylesheet" href="/vendor/bootstrap-icons/bootstrap-icons.min.css"><link rel="stylesheet" href="/css/galaxy.css"></head>
         <body><main id="fixture"></main><script type="module">
         import { createApp } from '/vendor/vue/vue.esm-browser.js'
         import { SettingsPage } from '/js/settings.js'
@@ -69,12 +69,12 @@ const web = path.resolve(__dirname, '../../web')
     assert.equal(await slider.inputValue(), '42')
     assert.equal(await experiment.isVisible(), true)
     assert.equal(await page.getByRole('img', { name: 'Advanced control' }).count(), 2)
-    assert.equal(await mode.locator('.bi-chevron-contract').count(), 1)
+    assert.equal(await mode.locator('.is-active').count(), 1)
     assert.equal(await page.getByRole('listbox').count(), 0)
-    assert.equal((await mode.innerText()).trim(), 'Advanced')
+    assert.equal((await mode.locator('.is-active').innerText()).trim(), 'Advanced')
     failNextSave = true
     await toggleMode()
-    assert.equal((await mode.innerText()).trim(), 'Advanced', 'failed saves keep the device mode selected')
+    assert.equal((await mode.locator('.is-active').innerText()).trim(), 'Advanced', 'failed saves keep the device mode selected')
     assert.equal(deviceMode, 'advanced')
     assert.equal(await slider.isVisible(), true)
     await mode.press('Space')
@@ -91,7 +91,7 @@ const web = path.resolve(__dirname, '../../web')
     assert.equal(await slider.isVisible(), true)
     await page.evaluate(() => vm.selectSection(vm.sections.find(section => section.id === 'longitudinal')))
     await page.waitForFunction(() => vm.state.data?.page === 'hub')
-    assert.equal((await mode.innerText()).trim(), 'Advanced')
+    assert.equal((await mode.locator('.is-active').innerText()).trim(), 'Advanced')
     assert.equal(await page.locator('.gx-row').filter({ hasText: 'Additional settings' }).count(), 0)
     await page.evaluate(() => vm.open('conditional/cem'))
     await page.getByRole('switch', { name: 'Default control' }).waitFor()
